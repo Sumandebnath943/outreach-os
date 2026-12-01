@@ -888,6 +888,7 @@ describe("end-to-end pipeline simulation", () => {
 
   it("S27 · reply rotation reaches contacts beyond the database response cap", async () => {
     const sim = new Sim("Reply rotation", "2026-11-23T04:30:00Z");
+    const rpc = vi.spyOn(sim.db, "rpc");
     const { POST } = await import("@/app/api/leads/import/route");
     await POST(new Request("http://sim/api/leads/import", { method: "POST", body: JSON.stringify({ rows: Array.from({ length: 1100 }, (_, i) => defaultLead({ email: `rotation${i}@example.com` })) }) }));
     for (const lead of sim.db.tables.leads) Object.assign(lead, { current_touch: 1, funnel_stage: "OUTREACH_ACTIVE", next_touch_due_at: "2027-02-01T04:30:00Z" });
@@ -897,6 +898,10 @@ describe("end-to-end pipeline simulation", () => {
     for (let i = 0; i < 4; i++) { await sim.cron(); sim.advance(10 * 60_000); }
     expect(sim.db.tables.leads.find(l => l.id === last.id)?.funnel_stage).toBe("REPLIED_TRIAGE");
     expect(sim.db.tables.leads.every(l => l.last_reply_checked_at)).toBe(true);
+    const stampBatches = rpc.mock.calls.filter(([name]) => name === "oos_record_reply_checks");
+    expect(stampBatches).toHaveLength(52);
+    expect(stampBatches.every(([, { p_ids, p_checked_at }]) =>
+      (p_ids as string[]).length <= 24 && (p_ids as string[]).length === (p_checked_at as string[]).length)).toBe(true);
   });
 
   it("S28 · closed-region backlog cannot starve a US lead", async () => {
@@ -1075,5 +1080,119 @@ describe("end-to-end pipeline simulation", () => {
     for (let i = 0; i < 3; i++) { sim.advance(DAY); await sim.cron(); }
     expect(sim.gmail.sentTo(LEAD_EMAIL)).toHaveLength(1);
     record(sim, ['Provider accepted T1 but its response was lost', 'Lead paused with a visible diagnosis; three later daily runs never resend']);
+  });
+
+  it.each(["PGRST202", "08006"])("S42 · a reply stamp RPC failure (%s) falls back without overwriting newer activity", async (code) => {
+    const sim = new Sim("Reply stamp fallback", "2026-11-23T04:30:00Z");
+    await sim.importLead();
+    await sim.importLead(defaultLead({ email: alias("batch-other") }));
+    const [first, second] = sim.db.tables.leads;
+    for (const lead of [first, second]) {
+      Object.assign(lead, {
+        current_touch: 1,
+        funnel_stage: "OUTREACH_ACTIVE",
+        next_touch_due_at: "2026-12-01T04:30:00Z",
+        email_check_next_at: "2026-12-01T04:30:00Z",
+      });
+    }
+    const updatedAt = second.updated_at;
+    const newerCheck = "2026-11-23T04:40:00.000Z";
+    const originalRpc = sim.db.rpc.bind(sim.db);
+    const rpc = vi.spyOn(sim.db, "rpc").mockImplementation(async (name, args) => {
+      if (name !== "oos_record_reply_checks") return originalRpc(name, args);
+      first.last_reply_checked_at = newerCheck;
+      return { data: null, error: { code, message: "RPC unavailable" }, count: null, status: 500 };
+    });
+    sim.advance(5 * 60_000);
+    const report = await sim.cron();
+
+    expect(report.repliesChecked).toBe(2);
+    expect(rpc.mock.calls.filter(([name]) => name === "oos_record_reply_checks")).toHaveLength(1);
+    expect(first.last_reply_checked_at).toBe(newerCheck);
+    expect(second.last_reply_checked_at).toBe("2026-11-23T04:35:00.000Z");
+    expect(second.updated_at).toBe(updatedAt);
+  });
+
+  it("S43 · a reply arriving after the background scan still stops a due follow-up", async () => {
+    const sim = new Sim("Reply arrives during dispatch", "2026-11-23T04:30:00Z");
+    await sim.importLead();
+    await sim.cron();
+    expect(sim.touches()).toEqual(["T1"]);
+    sim.advance(10 * 60_000);
+    sim.db.tables.leads[0].next_touch_due_at = new Date().toISOString();
+    const originalRpc = sim.db.rpc.bind(sim.db);
+    vi.spyOn(sim.db, "rpc").mockImplementation(async (name, args) => {
+      const result = await originalRpc(name, args);
+      if (name === "oos_record_reply_checks") sim.reply("Thanks, I'd like to talk.");
+      return result;
+    });
+
+    const report = await sim.cron();
+    expect(report.repliesChecked).toBe(1);
+    expect(report.repliesDetected).toBe(1);
+    expect(report.sent).toEqual([]);
+    expect(sim.touches()).toEqual(["T1"]);
+    expect(sim.lead().funnel_stage).toBe("REPLIED_TRIAGE");
+  });
+
+  it("S44 · reply scan deadline persists completed checks and leaves unstarted leads eligible", async () => {
+    const sim = new Sim("Partial reply stamp batch", "2026-11-23T04:30:00Z");
+    for (let index = 0; index < 8; index++) {
+      await sim.importLead(defaultLead({ email: alias(`deadline-${index}`) }));
+    }
+    const leads = [...sim.db.tables.leads].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const lead of leads) {
+      Object.assign(lead, {
+        current_touch: 1,
+        funnel_stage: "OUTREACH_ACTIVE",
+        next_touch_due_at: "2026-12-01T04:30:00Z",
+        email_check_next_at: "2026-12-01T04:30:00Z",
+      });
+    }
+    const client = sim.gmail.client();
+    let firstLookup = true;
+    const list = client.users.messages.list;
+    client.users.messages.list = (parameters) => {
+      if (firstLookup) {
+        firstLookup = false;
+        sim.advance(600);
+      }
+      return list(parameters);
+    };
+    vi.spyOn(sim.gmail, "client").mockReturnValue(client);
+
+    const report = await processQueue("cron", 1000);
+    expect(report.repliesChecked).toBe(6);
+    expect(leads.slice(0, 6).every((lead) => lead.last_reply_checked_at)).toBe(true);
+    expect(leads.slice(6).every((lead) => lead.last_reply_checked_at === null)).toBe(true);
+  });
+
+  it("S45 · production worker emits one aggregate metrics record without lead details", async () => {
+    const sim = new Sim("Queue metrics", "2026-11-23T04:30:00Z");
+    const { POST } = await import("@/app/api/leads/import/route");
+    const imported = await POST(new Request("http://sim/api/leads/import", {
+      method: "POST",
+      body: JSON.stringify({ rows: [defaultLead()] }),
+    }));
+    expect(imported.status).toBe(200);
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      await sim.cron();
+      expect(info).toHaveBeenCalledTimes(1);
+      const [[label, payload]] = info.mock.calls;
+      expect(label).toBe("[queue] metrics");
+      expect(payload).not.toContain(LEAD_EMAIL);
+      expect(JSON.parse(payload)).toMatchObject({
+        trigger: "cron",
+        result: "completed",
+        elapsedMs: { setup: expect.any(Number), replySync: expect.any(Number), dispatch: expect.any(Number) },
+        prechecksCompleted: 1,
+        sent: 1,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      info.mockRestore();
+    }
   });
 });

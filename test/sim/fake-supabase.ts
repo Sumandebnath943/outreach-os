@@ -195,6 +195,17 @@ export class FakeSupabase {
   }
 
   async rpc(name: string, args: Record<string, unknown>): Promise<PgResult> {
+    if (name === "oos_record_reply_checks") {
+      const ids = args.p_ids as string[];
+      const checkedAt = args.p_checked_at as string[];
+      for (const [index, id] of ids.entries()) {
+        const lead = this.tables.leads.find((r) => r.id === id && isNull(r.deleted_at));
+        if (lead && (isNull(lead.last_reply_checked_at) || cmp(lead.last_reply_checked_at, checkedAt[index]) < 0)) {
+          lead.last_reply_checked_at = checkedAt[index];
+        }
+      }
+      return { data: null, error: null, count: null, status: 204 };
+    }
     if (name === "oos_bump_engagement") {
       const lead = this.tables.leads.find((r) => r.id === args.p_lead);
       if (!lead) return { data: [], error: null, count: null, status: 200 };
@@ -299,10 +310,17 @@ class FakeQuery implements PromiseLike<PgResult> {
     this.filters.push((r) => !isNull(get(r, col)) && cmp(get(r, col), v) >= 0);
     return this;
   }
-  /** Only the `col.ilike.%x%` form used by the lead search. */
+  /** Filter forms used by lead search and reply-check timestamp writes. */
   or(expr: string) {
-    const parts = expr.split(",").map((p) => p.match(/^(\w+)\.ilike\.%(.*)%$/));
-    this.filters.push((r) => parts.some((m) => !!m && String(r[m[1]] ?? "").toLowerCase().includes(m[2].toLowerCase())));
+    const parts = expr.split(",").map((p) => p.match(/^(\w+)\.(ilike|is|lt)\.(.*)$/));
+    this.filters.push((r) => parts.some((part) => {
+      if (!part) return false;
+      const [, col, op, value] = part;
+      const cell = r[col];
+      if (op === "is") return value === "null" && isNull(cell);
+      if (op === "lt") return !isNull(cell) && cmp(cell, value) < 0;
+      return String(cell ?? "").toLowerCase().includes(value.slice(1, -1).toLowerCase());
+    }));
     return this;
   }
   order(col: string, opts: { ascending?: boolean; nullsFirst?: boolean } = {}) {
@@ -416,7 +434,8 @@ class FakeQuery implements PromiseLike<PgResult> {
       case "update": {
         const matched = t.filter(this.match);
         const patch = clone(this.payload as Row);
-        const nexts: Row[] = matched.map((r) => ({ ...r, ...patch, ...(HAS_UPDATED_AT.has(this.table) ? { updated_at: nowIso() } : {}) }));
+        const replyStampOnly = this.table === "leads" && Object.keys(patch).length === 1 && "last_reply_checked_at" in patch;
+        const nexts: Row[] = matched.map((r) => ({ ...r, ...patch, ...(HAS_UPDATED_AT.has(this.table) && !replyStampOnly ? { updated_at: nowIso() } : {}) }));
         if (this.table === 'leads') nexts.forEach((next, i) => {
           if (next.email !== matched[i].email) Object.assign(next, { email_check_status: 'PENDING', email_check_reason: null, email_check_warnings: [], email_checked_at: null, email_check_next_at: nowIso(), approval_status: 'PENDING' });
         });

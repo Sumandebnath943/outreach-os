@@ -1,6 +1,6 @@
 # OutreachOS
 
-> **Current upgrade:** apply migrations through **015_preserve_send_quota.sql**. See [prechecks, design and production validation](docs/UPGRADE_014.md). Free built-in checks are included; Reoon remains deferred.
+> **Current upgrade:** apply migrations through **016_batch_reply_checks.sql**. See the [worker CPU rollout and rollback guide](docs/WORKER_CPU.md) and the [email precheck upgrade](docs/UPGRADE_014.md).
 
 A self-hosted job search and cold outreach funnel CRM for **Suman Debnath**. It is aimed at Senior Brand Marketing Manager, AI PMM and AI PM roles in India and the US.
 

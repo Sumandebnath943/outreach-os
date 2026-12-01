@@ -38,6 +38,8 @@ const CLAIM_MINUTES = 15;
 const RETRY_BACKOFF_MS = 60 * 60 * 1000;
 /** Leads attempted per run (one email is sent per jitter slot). */
 const MAX_ATTEMPTS_PER_RUN = 3;
+const REPLY_CHECK_CONCURRENCY = 6;
+const REPLY_CHECK_BATCH_SIZE = 24;
 
 // ───────────────────────────── templates & drafts ─────────────────────────────
 
@@ -166,12 +168,11 @@ async function oooResumeAt(lead: Lead, insight: ReplyInsight, receivedAt: Date, 
   return afterReturn > onSchedule ? afterReturn : onSchedule;
 }
 
-export async function applyInbound(lead: Lead, result: ReplyCheck, mailbox?: string): Promise<"REPLY" | "BOUNCE" | null> {
+export async function applyInbound(candidate: Pick<Lead, "id">, result: ReplyCheck, mailbox?: string): Promise<"REPLY" | "BOUNCE" | null> {
   if (result.kind === "NONE") return null;
-  const fresh = must(await db().from("leads").select("*").eq("id", lead.id).maybeSingle(), "recheck inbound lead") as Lead | null;
-  if (!fresh || fresh.deleted_at) return null;
-  if (!SENDABLE_STAGES.includes(fresh.funnel_stage) && !(fresh.funnel_stage === "CLOSED_ARCHIVE" && fresh.sub_stage === "GHOSTED")) return null;
-  lead = fresh;
+  const lead = must(await db().from("leads").select("*").eq("id", candidate.id).maybeSingle(), "recheck inbound lead") as Lead | null;
+  if (!lead || lead.deleted_at) return null;
+  if (!SENDABLE_STAGES.includes(lead.funnel_stage) && !(lead.funnel_stage === "CLOSED_ARCHIVE" && lead.sub_stage === "GHOSTED")) return null;
   await db().from("email_logs").delete().eq("lead_id", lead.id).eq("status", "QUEUED_FOR_APPROVAL");
 
   if (result.kind === "REPLY") {
@@ -282,10 +283,14 @@ async function firstSentAt(leadIds: string[]): Promise<Map<string, Date>> {
   return map;
 }
 
+type InboundLead = Pick<Lead, "id" | "email" | "gmail_thread_id" | "created_at" | "replied_at">;
+type ReplyCandidate = InboundLead & Pick<Lead, "last_reply_checked_at">;
+const REPLY_CANDIDATE_COLUMNS = "id, email, gmail_thread_id, created_at, replied_at, last_reply_checked_at";
+
 /** Checks Gmail for a reply/bounce newer than the lead's cutoff and applies it. */
 async function syncInbound(
   gmail: gmail_v1.Gmail,
-  lead: Lead,
+  lead: InboundLead,
   senderEmail: string,
   firstSent?: Date,
 ): Promise<"REPLY" | "BOUNCE" | null> {
@@ -303,6 +308,51 @@ async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>,
       }
     }),
   );
+}
+
+type ReplyStamp = { id: string; checkedAt: string };
+type ReplyMetrics = {
+  candidates: number;
+  attempted: number;
+  batchWrites: number;
+  batchFailures: number;
+  fallbackWrites: number;
+  writeFailures: number;
+  writeMs: number;
+};
+
+async function saveReplyStamps(stamps: ReplyStamp[], useBatch: boolean, metrics: ReplyMetrics): Promise<boolean> {
+  if (!stamps.length) return useBatch;
+  const started = performance.now();
+  try {
+    if (useBatch) {
+      metrics.batchWrites++;
+      const result = await db().rpc("oos_record_reply_checks", {
+        p_ids: stamps.map(({ id }) => id),
+        p_checked_at: stamps.map(({ checkedAt }) => checkedAt),
+      });
+      if (!result.error) return true;
+      metrics.batchFailures++;
+      if (result.error.code !== "PGRST202" && result.error.code !== "42883") {
+        console.warn("[queue] reply-check batch write failed; using individual writes", result.error.code);
+      }
+    }
+
+    // One failed RPC is enough to use the legacy write path for the rest of this run.
+    await pool(stamps, REPLY_CHECK_CONCURRENCY, async ({ id, checkedAt }) => {
+      metrics.fallbackWrites++;
+      const result = await db()
+        .from("leads")
+        .update({ last_reply_checked_at: checkedAt })
+        .eq("id", id)
+        .is("deleted_at", null)
+        .or(`last_reply_checked_at.is.null,last_reply_checked_at.lt.${checkedAt}`);
+      if (result.error) metrics.writeFailures++;
+    }, Infinity);
+    return false;
+  } finally {
+    metrics.writeMs += performance.now() - started;
+  }
 }
 
 // ───────────────────────────── dispatch ─────────────────────────────
@@ -506,6 +556,52 @@ async function claimLead(lead: Lead, mode: ExecutionMode): Promise<Lead | null> 
 
 export async function processQueue(trigger: string, budgetMs = 50_000): Promise<QueueReport> {
   const started = Date.now();
+  const startedAt = performance.now();
+  const elapsedMs: Partial<Record<QueuePhase, number>> = {};
+  const metrics: QueueMetrics = {
+    prechecksCompleted: 0,
+    replySync: { candidates: 0, attempted: 0, batchWrites: 0, batchFailures: 0, fallbackWrites: 0, writeFailures: 0, writeMs: 0 },
+  };
+  let phase: QueuePhase = "setup";
+  let phaseStarted = startedAt;
+  const nextPhase = (next: QueuePhase) => {
+    const now = performance.now();
+    elapsedMs[phase] = Math.round(now - phaseStarted);
+    phase = next;
+    phaseStarted = now;
+  };
+  let report: QueueReport | undefined;
+  try {
+    report = await runQueue(trigger, started, budgetMs, nextPhase, metrics);
+    return report;
+  } finally {
+    if (process.env.NODE_ENV === "production") {
+      const now = performance.now();
+      elapsedMs[phase] = Math.round(now - phaseStarted);
+      console.info("[queue] metrics", JSON.stringify({
+        trigger,
+        result: report ? "completed" : "error",
+        elapsedMs,
+        totalMs: Math.round(now - startedAt),
+        replySync: { ...metrics.replySync, writeMs: Math.round(metrics.replySync.writeMs), checked: report?.repliesChecked },
+        prechecksCompleted: metrics.prechecksCompleted,
+        sent: report?.sent.length,
+        dispatchFailures: report?.failed.length,
+      }));
+    }
+  }
+}
+
+type QueuePhase = "setup" | "prechecks" | "digestAndNurture" | "replySync" | "archiveAndQuota" | "dispatch";
+type QueueMetrics = { prechecksCompleted: number; replySync: ReplyMetrics };
+
+async function runQueue(
+  trigger: string,
+  started: number,
+  budgetMs: number,
+  nextPhase: (next: QueuePhase) => void,
+  metrics: QueueMetrics,
+): Promise<QueueReport> {
   const deadline = started + budgetMs;
   const settings = await getSettings();
   const gmail = gmailClient(settings);
@@ -531,10 +627,13 @@ export async function processQueue(trigger: string, budgetMs = 50_000): Promise<
     notes: [],
   };
 
+  nextPhase("prechecks");
   const checkedEmails = await processEmailChecks();
+  metrics.prechecksCompleted = checkedEmails;
   if (checkedEmails) report.notes.push(`Email prechecks completed: ${checkedEmails}. Only passed addresses can send.`);
 
   // 0 ─ Morning digest (once per day, after DIGEST_TIME in the owner's timezone).
+  nextPhase("digestAndNurture");
   try {
     if (await maybeSendDigest(settings)) report.notes.push("Daily digest sent to Telegram.");
   } catch (e) {
@@ -558,45 +657,68 @@ export async function processQueue(trigger: string, budgetMs = 50_000): Promise<
 
   // 2 ─ Reply kill-switch: poll Gmail for every lead with an active sequence, plus recently
   //     ghosted leads (a late reply moves them back to triage).
+  nextPhase("replySync");
+  const replyMetrics = metrics.replySync;
   let gmailAuthFailed = false;
   if (gmail) {
     const [active, ghosted] = await Promise.all([
       db()
         .from("leads")
-        .select("*").is("deleted_at", null)
+        .select(REPLY_CANDIDATE_COLUMNS).is("deleted_at", null)
         .eq("sequence_active", true)
         .gte("current_touch", 1)
         .in("funnel_stage", SENDABLE_STAGES)
         .order("last_reply_checked_at", { ascending: true, nullsFirst: true }).order("id").limit(300),
       db()
         .from("leads")
-        .select("*").is("deleted_at", null)
+        .select(REPLY_CANDIDATE_COLUMNS).is("deleted_at", null)
         .eq("funnel_stage", "CLOSED_ARCHIVE")
         .eq("sub_stage", "GHOSTED")
         .gte("archived_at", addCalendarDays(now, -LATE_REPLY_WINDOW_DAYS).toISOString())
         .order("last_reply_checked_at", { ascending: true, nullsFirst: true }).order("id").limit(300),
     ]);
-    const leads = [...(must(active, "load active leads") as Lead[]), ...(must(ghosted, "load ghosted leads") as Lead[])].sort((a, b) =>
+    const leads = [...(must(active, "load active leads") as ReplyCandidate[]), ...(must(ghosted, "load ghosted leads") as ReplyCandidate[])].sort((a, b) =>
       (a.last_reply_checked_at ? Date.parse(a.last_reply_checked_at) : 0) - (b.last_reply_checked_at ? Date.parse(b.last_reply_checked_at) : 0) || a.id.localeCompare(b.id));
+    replyMetrics.candidates = leads.length;
     const firstSent = await firstSentAt(leads.map((l) => l.id));
-    await pool(
-      leads,
-      6,
-      async (lead) => {
-        if (gmailAuthFailed) return;
+    const replyDeadline = started + budgetMs * 0.6;
+    const stamps: ReplyStamp[] = [];
+    let writes = Promise.resolve(true);
+    let pendingBatches = 0;
+    const flushStamps = () => {
+      const batch = stamps.splice(0, REPLY_CHECK_BATCH_SIZE);
+      pendingBatches++;
+      writes = writes.then(async (useBatch) => {
         try {
-          const outcome = await syncInbound(gmail, lead, settings.sender_email, firstSent.get(lead.id));
-          report.repliesChecked++;
-          await db().from("leads").update({ last_reply_checked_at: new Date().toISOString() }).eq("id", lead.id);
-          if (outcome === "REPLY") report.repliesDetected++;
-          if (outcome === "BOUNCE") report.bounces++;
-        } catch (e) {
-          if (isGmailAuthError(e)) gmailAuthFailed = true;
-          else { console.error("[queue] reply check failed", lead.email, e); await db().from("leads").update({ last_reply_checked_at: new Date().toISOString() }).eq("id", lead.id); }
+          return await saveReplyStamps(batch, useBatch, replyMetrics);
+        } finally {
+          pendingBatches--;
         }
-      },
-      started + budgetMs * 0.6,
-    );
+      });
+    };
+    await pool(leads, REPLY_CHECK_CONCURRENCY, async (lead) => {
+      if (gmailAuthFailed) return;
+      replyMetrics.attempted++;
+      try {
+        const outcome = await syncInbound(gmail, lead, settings.sender_email, firstSent.get(lead.id));
+        report.repliesChecked++;
+        if (outcome === "REPLY") report.repliesDetected++;
+        if (outcome === "BOUNCE") report.bounces++;
+      } catch (e) {
+        if (isGmailAuthError(e)) {
+          gmailAuthFailed = true;
+          return;
+        }
+        console.error("[queue] reply check failed", lead.email, e);
+      }
+      stamps.push({ id: lead.id, checkedAt: new Date().toISOString() });
+      if (stamps.length === REPLY_CHECK_BATCH_SIZE) flushStamps();
+      // Keep one write in flight and at most one full batch waiting behind it.
+      if (pendingBatches >= 2) await writes;
+    }, replyDeadline);
+    if (stamps.length) flushStamps();
+    await writes;
+    if (replyMetrics.writeFailures) report.notes.push(`Could not save reply-check timestamps for ${replyMetrics.writeFailures} leads. They remain eligible for a future scan.`);
     if (gmailAuthFailed) {
       report.notes.push("Gmail authorization failed (token revoked or expired) — reconnect Gmail in Settings. Sending is paused until then.");
       report.gmailConnected = false;
@@ -608,6 +730,7 @@ export async function processQueue(trigger: string, budgetMs = 50_000): Promise<
   }
 
   // 3 ─ Auto-archive ghosted leads (Touch 4 sent, archive window elapsed).
+  nextPhase("archiveAndQuota");
   const ghosts = await db()
     .from("leads")
     .select("*").is("deleted_at", null)
@@ -646,6 +769,7 @@ export async function processQueue(trigger: string, budgetMs = 50_000): Promise<
   }
 
   // 5 ─ Due touches inside the recipient's business-hours window.
+  nextPhase("dispatch");
   const openRegions = (["INDIA", "US", "GLOBAL"] as const).filter(g => isInSendWindow(g, settings));
   if (!openRegions.length) return report;
   let q = db()
