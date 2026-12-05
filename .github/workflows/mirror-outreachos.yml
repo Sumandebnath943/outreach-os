@@ -1,0 +1,45 @@
+name: Sync OutreachOS mirror
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: outreachos-mirror-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'Sumandebnath943/outreach-os' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Push main to the mirror
+        shell: bash
+        env:
+          MIRROR_KEY: ${{ secrets.OUTREACHOS_MIRROR_KEY }}
+        run: |
+          if [[ -z "$MIRROR_KEY" ]]; then
+            echo '::error::Add the OUTREACHOS_MIRROR_KEY Actions secret to the original repository.'
+            exit 1
+          fi
+
+          umask 077
+          key_file="$RUNNER_TEMP/outreachos-mirror-key"
+          known_hosts="$RUNNER_TEMP/outreachos-known-hosts"
+          mirror_workdir="$RUNNER_TEMP/outreachos-source.git"
+          printf '%s\n' "$MIRROR_KEY" | tr -d '\r' > "$key_file"
+          unset MIRROR_KEY
+
+          # Pin the GitHub Ed25519 host key published in GitHub's SSH fingerprints docs.
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$known_hosts"
+
+          git clone --bare --single-branch --branch main \
+            https://github.com/Sumandebnath943/outreach-os.git "$mirror_workdir"
+
+          export GIT_SSH_COMMAND="ssh -i '$key_file' -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile='$known_hosts' -o StrictHostKeyChecking=yes"
+          git -C "$mirror_workdir" push git@github.com:sumandebnath944/outreachos.git \
+            refs/heads/main:refs/heads/main
