@@ -60,6 +60,20 @@ import { alias, CHROME_UA, DAY, defaultLead, fmt, GMAIL_PROXY_UA, LEAD_EMAIL, SC
 const HOUR = 60 * 60 * 1000;
 const MON_0830_IST = "2026-11-23T03:00:00.000Z"; // Mon 23 Nov 2026, 08:30 IST — before the 10:00 window
 
+async function seedReplyCandidates(sim: Sim, count: number) {
+  await sim.db.from("leads").insert(Array.from({ length: count }, (_, index) => ({
+    ...defaultLead({ email: `reply-scan-${index}@example.com` }),
+    current_touch: 1,
+    funnel_stage: "OUTREACH_ACTIVE",
+    sequence_active: true,
+    gmail_thread_id: `scan-thread-${index}`,
+    email_check_status: "PASSED",
+    next_touch_due_at: "2026-12-01T04:30:00.000Z",
+    last_reply_checked_at: new Date(Date.now() - DAY + index * 1000).toISOString(),
+  })));
+  return sim.db.tables.leads;
+}
+
 const report: { title: string; result: string[]; timeline: string[] }[] = [];
 function record(sim: Sim, result: string[]) {
   report.push({ title: sim.title, result, timeline: sim.timeline });
@@ -1152,12 +1166,13 @@ describe("end-to-end pipeline simulation", () => {
     const client = sim.gmail.client();
     let firstLookup = true;
     const list = client.users.messages.list;
-    client.users.messages.list = (parameters) => {
+    client.users.messages.list = async (parameters) => {
+      const result = await list(parameters);
       if (firstLookup) {
         firstLookup = false;
         sim.advance(600);
       }
-      return list(parameters);
+      return result;
     };
     vi.spyOn(sim.gmail, "client").mockReturnValue(client);
 
@@ -1194,5 +1209,123 @@ describe("end-to-end pipeline simulation", () => {
       vi.unstubAllEnvs();
       info.mockRestore();
     }
+  });
+
+  it("S46 · the background quota counts thread reads, searches and delivery-notice reads", async () => {
+    const sim = new Sim("Gmail background quota budget", MON_0830_IST);
+    const leads = await seedReplyCandidates(sim, 95);
+    leads[0].gmail_thread_id = null;
+    sim.advance(1000);
+    sim.gmail.receive({
+      from: "mailer-daemon@example.com",
+      subject: "Delivery Status Notification (Delay)",
+      snippet: `Delivery to ${leads[0].email} is temporarily delayed. Gmail will retry.`,
+    });
+    const client = sim.gmail.client();
+    vi.spyOn(sim.gmail, "client").mockReturnValue(client);
+    const thread = vi.spyOn(client.users.threads, "get");
+    const list = vi.spyOn(client.users.messages, "list");
+    const get = vi.spyOn(client.users.messages, "get");
+
+    const report = await sim.cron();
+
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenNthCalledWith(1, expect.objectContaining({ format: "metadata" }), { retry: false });
+    expect(get).toHaveBeenNthCalledWith(2, expect.objectContaining({ format: "full" }), { retry: false });
+    const quotaUsed = thread.mock.calls.length * 40 + list.mock.calls.length * 5 + 20 + 60;
+    expect(quotaUsed).toBeGreaterThan(4500 - 40); // less than one thread lookup remains
+    expect(quotaUsed).toBeLessThanOrEqual(4500);
+    expect(report.notes.join(" ")).toContain("Gmail background quota budget reached");
+    expect(report.bounces).toBe(0);
+    expect(report.repliesChecked).toBeLessThan(leads.length);
+    expect(leads.filter((lead) => lead.last_reply_checked_at === sim.now.toISOString())).toHaveLength(report.repliesChecked);
+    expect(leads.at(-1)?.last_reply_checked_at).not.toBe(sim.now.toISOString());
+  });
+
+  it.each([
+    ["the per-user query-cost quota", {
+      code: 403,
+      response: { data: { error: { message: "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user'" } } },
+    }],
+    ["a structured Gmail reason", { response: { status: 403, data: { error: { errors: [{ reason: "userRateLimitExceeded" }] } } } }],
+    ["HTTP 429", { response: { status: 429 } }],
+  ])("S47 · %s stops background checks and preserves retry order", async (_label, failure) => {
+    const sim = new Sim("Gmail rate limit", MON_0830_IST);
+    const leads = await seedReplyCandidates(sim, 10);
+    const oldest = leads[0];
+    const previousCheck = oldest.last_reply_checked_at;
+    const deferredCheck = leads[6].last_reply_checked_at;
+    const client = sim.gmail.client();
+    vi.spyOn(sim.gmail, "client").mockReturnValue(client);
+    const thread = vi.spyOn(client.users.threads, "get")
+      .mockRejectedValueOnce(Object.assign(new Error("Gmail request failed"), failure));
+
+    const limited = await sim.cron();
+    expect(thread.mock.calls.map(([params]) => params.id)).toEqual(leads.slice(0, 6).map((lead) => lead.gmail_thread_id));
+    expect(limited.gmailConnected).toBe(true);
+    expect(limited.notes.join(" ")).toContain("Gmail rate limit reached");
+    expect(limited.notes.join(" ")).not.toContain("reconnect Gmail");
+    expect(oldest.last_reply_checked_at).toBe(previousCheck);
+    expect(leads[6].last_reply_checked_at).toBe(deferredCheck);
+
+    const retryOrder = leads.toSorted((a, b) =>
+      String(a.last_reply_checked_at).localeCompare(String(b.last_reply_checked_at)) || String(a.id).localeCompare(String(b.id)));
+    thread.mockClear();
+    sim.advance(10 * 60_000);
+    const retried = await sim.cron();
+    expect(thread.mock.calls.map(([params]) => params.id)).toEqual(retryOrder.map((lead) => lead.gmail_thread_id));
+    expect(retried.repliesChecked).toBe(leads.length);
+    expect(oldest.last_reply_checked_at).toBe(sim.now.toISOString());
+    expect(leads[6].last_reply_checked_at).toBe(sim.now.toISOString());
+  });
+
+  it("S48 · a transient Gmail failure keeps the old stamp while successful checks advance", async () => {
+    const sim = new Sim("Reply-check timestamp retry", MON_0830_IST);
+    const [ghosted, active] = await seedReplyCandidates(sim, 2);
+    Object.assign(ghosted, { funnel_stage: "CLOSED_ARCHIVE", sub_stage: "GHOSTED", archived_at: sim.now.toISOString(), sequence_active: false });
+    const previousCheck = ghosted.last_reply_checked_at;
+    const client = sim.gmail.client();
+    vi.spyOn(sim.gmail, "client").mockReturnValue(client);
+    const thread = vi.spyOn(client.users.threads, "get")
+      .mockRejectedValueOnce(Object.assign(new Error("Gmail temporarily unavailable"), { code: 503 }));
+
+    const report = await sim.cron();
+    expect(report.repliesChecked).toBe(1);
+    expect(ghosted.last_reply_checked_at).toBe(previousCheck);
+    expect(active.last_reply_checked_at).toBe(sim.now.toISOString());
+
+    thread.mockClear();
+    sim.advance(10 * 60_000);
+    expect((await sim.cron()).repliesChecked).toBe(2);
+    expect(thread.mock.calls.map(([params]) => params.id)).toEqual([ghosted.gmail_thread_id, active.gmail_thread_id]);
+    expect(ghosted.last_reply_checked_at).toBe(sim.now.toISOString());
+  });
+
+  it("S49 · a Gmail rate limit in the live check blocks a follow-up after a successful background check", async () => {
+    const sim = new Sim("Pre-send Gmail rate limit", "2026-11-23T04:30:00Z");
+    await sim.importLead();
+    await sim.cron();
+    expect(sim.touches()).toEqual(["T1"]);
+    sim.advance(10 * 60_000);
+    sim.db.tables.leads[0].next_touch_due_at = sim.now.toISOString();
+    const originalRpc = sim.db.rpc.bind(sim.db);
+    vi.spyOn(sim.db, "rpc").mockImplementation(async (name, args) => {
+      const result = await originalRpc(name, args);
+      if (name === "oos_record_reply_checks") sim.reply("Thanks, I'd like to talk.");
+      return result;
+    });
+    const client = sim.gmail.client();
+    vi.spyOn(sim.gmail, "client").mockReturnValue(client);
+    const thread = vi.spyOn(client.users.threads, "get");
+    const get = vi.spyOn(client.users.messages, "get").mockRejectedValueOnce(Object.assign(new Error("Too Many Requests"), { code: 429 }));
+
+    const report = await sim.cron();
+    expect(thread).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledWith(expect.objectContaining({ format: "full" }), { retry: false });
+    expect(report.repliesChecked).toBe(1);
+    expect(report.failed).toEqual([expect.objectContaining({ error: "pre-send verification: Too Many Requests" })]);
+    expect(report.notes.join(" ")).toContain("Gmail rate limit reached during pre-send verification");
+    expect(report.sent).toEqual([]);
+    expect(sim.touches()).toEqual(["T1"]);
   });
 });

@@ -6,7 +6,7 @@ import { countSentSince, db, getSettings, logEvent, must, updateLead } from "./d
 import { suppression } from "./lead-query";
 import { checkLeadEmail, processEmailChecks } from './email-check';
 import { env } from "./env";
-import { checkInbound, gmailClient, isGmailAuthError, sendViaGmail, type ReplyCheck } from "./gmail";
+import { checkInbound, gmailClient, isGmailAuthError, isGmailRateLimitError, sendViaGmail, type ReplyCheck } from "./gmail";
 import { analyzeReply } from "./groq";
 import { appendReference, buildMime, newMessageId, replySubject } from "./mime";
 import { isResendConfigured, sendViaResend } from "./resend";
@@ -40,6 +40,8 @@ const RETRY_BACKOFF_MS = 60 * 60 * 1000;
 const MAX_ATTEMPTS_PER_RUN = 3;
 const REPLY_CHECK_CONCURRENCY = 6;
 const REPLY_CHECK_BATCH_SIZE = 24;
+// Gmail publishes 6,000 units per user per minute. Reserve 1,500 for live checks and other calls.
+const REPLY_SCAN_QUOTA_UNITS = 4_500;
 
 // ───────────────────────────── templates & drafts ─────────────────────────────
 
@@ -292,17 +294,18 @@ async function syncInbound(
   gmail: gmail_v1.Gmail,
   lead: InboundLead,
   senderEmail: string,
-  firstSent?: Date,
+  firstSent: Map<string, Date>,
+  spendQuota?: (units: number) => void,
 ): Promise<"REPLY" | "BOUNCE" | null> {
-  const sent = firstSent ?? (await firstSentAt([lead.id])).get(lead.id);
-  return applyInbound(lead, await checkInbound(gmail, lead, senderEmail, inboundCutoff(sent, lead)), senderEmail);
+  const cutoff = inboundCutoff(firstSent.get(lead.id), lead);
+  return applyInbound(lead, await checkInbound(gmail, lead, senderEmail, cutoff, spendQuota), senderEmail);
 }
 
-async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>, deadline: number) {
+async function pool<T>(items: T[], size: number, fn: (item: T) => Promise<void>, canStart = () => true) {
   let i = 0;
   await Promise.all(
     Array.from({ length: Math.min(size, items.length) }, async () => {
-      while (i < items.length && Date.now() < deadline) {
+      while (i < items.length && canStart()) {
         const item = items[i++];
         await fn(item);
       }
@@ -314,6 +317,9 @@ type ReplyStamp = { id: string; checkedAt: string };
 type ReplyMetrics = {
   candidates: number;
   attempted: number;
+  failed: number;
+  quotaUnits: number;
+  stopReason: "quotaBudget" | "gmailRateLimit" | "gmailAuth" | "timeBudget" | null;
   batchWrites: number;
   batchFailures: number;
   fallbackWrites: number;
@@ -348,7 +354,7 @@ async function saveReplyStamps(stamps: ReplyStamp[], useBatch: boolean, metrics:
         .is("deleted_at", null)
         .or(`last_reply_checked_at.is.null,last_reply_checked_at.lt.${checkedAt}`);
       if (result.error) metrics.writeFailures++;
-    }, Infinity);
+    });
     return false;
   } finally {
     metrics.writeMs += performance.now() - started;
@@ -560,7 +566,10 @@ export async function processQueue(trigger: string, budgetMs = 50_000): Promise<
   const elapsedMs: Partial<Record<QueuePhase, number>> = {};
   const metrics: QueueMetrics = {
     prechecksCompleted: 0,
-    replySync: { candidates: 0, attempted: 0, batchWrites: 0, batchFailures: 0, fallbackWrites: 0, writeFailures: 0, writeMs: 0 },
+    replySync: {
+      candidates: 0, attempted: 0, failed: 0, quotaUnits: 0, stopReason: null,
+      batchWrites: 0, batchFailures: 0, fallbackWrites: 0, writeFailures: 0, writeMs: 0,
+    },
   };
   let phase: QueuePhase = "setup";
   let phaseStarted = startedAt;
@@ -655,11 +664,9 @@ async function runQueue(
     }
   }
 
-  // 2 ─ Reply kill-switch: poll Gmail for every lead with an active sequence, plus recently
-  //     ghosted leads (a late reply moves them back to triage).
+  // 2 ─ Reply kill-switch: scan active sequences and recently ghosted leads, oldest check first.
   nextPhase("replySync");
   const replyMetrics = metrics.replySync;
-  let gmailAuthFailed = false;
   if (gmail) {
     const [active, ghosted] = await Promise.all([
       db()
@@ -682,6 +689,17 @@ async function runQueue(
     replyMetrics.candidates = leads.length;
     const firstSent = await firstSentAt(leads.map((l) => l.id));
     const replyDeadline = started + budgetMs * 0.6;
+    const scanStopped = new Error("Background reply scan stopped");
+    const canSpend = (units: number) => {
+      if (replyMetrics.stopReason) return false;
+      if (replyMetrics.quotaUnits + units <= REPLY_SCAN_QUOTA_UNITS) return true;
+      replyMetrics.stopReason = "quotaBudget";
+      return false;
+    };
+    const spendQuota = (units: number) => {
+      if (!canSpend(units)) throw scanStopped;
+      replyMetrics.quotaUnits += units;
+    };
     const stamps: ReplyStamp[] = [];
     let writes = Promise.resolve(true);
     let pendingBatches = 0;
@@ -697,33 +715,44 @@ async function runQueue(
       });
     };
     await pool(leads, REPLY_CHECK_CONCURRENCY, async (lead) => {
-      if (gmailAuthFailed) return;
       replyMetrics.attempted++;
       try {
-        const outcome = await syncInbound(gmail, lead, settings.sender_email, firstSent.get(lead.id));
+        const outcome = await syncInbound(gmail, lead, settings.sender_email, firstSent, spendQuota);
         report.repliesChecked++;
         if (outcome === "REPLY") report.repliesDetected++;
         if (outcome === "BOUNCE") report.bounces++;
       } catch (e) {
-        if (isGmailAuthError(e)) {
-          gmailAuthFailed = true;
-          return;
+        if (e === scanStopped) return;
+        replyMetrics.failed++;
+        if (isGmailRateLimitError(e)) {
+          if (replyMetrics.stopReason !== "gmailAuth") replyMetrics.stopReason = "gmailRateLimit";
+        } else if (isGmailAuthError(e)) {
+          replyMetrics.stopReason = "gmailAuth";
+        } else {
+          console.error("[queue] reply check failed", lead.email, e);
         }
-        console.error("[queue] reply check failed", lead.email, e);
+        return;
       }
       stamps.push({ id: lead.id, checkedAt: new Date().toISOString() });
       if (stamps.length === REPLY_CHECK_BATCH_SIZE) flushStamps();
       // Keep one write in flight and at most one full batch waiting behind it.
       if (pendingBatches >= 2) await writes;
-    }, replyDeadline);
+    }, () => Date.now() < replyDeadline && canSpend(1));
     if (stamps.length) flushStamps();
     await writes;
+    if (!replyMetrics.stopReason && replyMetrics.attempted < leads.length) replyMetrics.stopReason = "timeBudget";
     if (replyMetrics.writeFailures) report.notes.push(`Could not save reply-check timestamps for ${replyMetrics.writeFailures} leads. They remain eligible for a future scan.`);
-    if (gmailAuthFailed) {
+    if (replyMetrics.stopReason === "gmailAuth") {
       report.notes.push("Gmail authorization failed (token revoked or expired) — reconnect Gmail in Settings. Sending is paused until then.");
       report.gmailConnected = false;
     } else if (report.repliesChecked < leads.length) {
-      report.notes.push(`Reply sync checked ${report.repliesChecked}/${leads.length} leads before time budget.`);
+      const reason = {
+        quotaBudget: "Gmail background quota budget reached",
+        gmailRateLimit: "Gmail rate limit reached",
+        timeBudget: "Reply scan time budget reached",
+      };
+      const prefix = replyMetrics.stopReason ? `${reason[replyMetrics.stopReason]}. ` : "";
+      report.notes.push(`${prefix}Reply sync checked ${report.repliesChecked}/${leads.length} leads. Remaining checks are eligible for the next run.`);
     }
   } else {
     report.notes.push("Gmail not connected — reply detection skipped.");
@@ -762,7 +791,7 @@ async function runQueue(
   await db().from("system_settings").update({ last_queue_run_at: new Date().toISOString() }).eq("id", 1);
 
   // Never send while follow-ups cannot be verified against the inbox.
-  if (gmailAuthFailed) return report;
+  if (replyMetrics.stopReason === "gmailAuth") return report;
   if (report.quota.sent >= dailyCap.cap) {
     report.notes.push(dailyCap.warmupWeek ? `Warm-up week ${dailyCap.warmupWeek} cap (${dailyCap.cap}/day) reached.` : "Daily send limit reached.");
     return report;
@@ -822,16 +851,21 @@ async function runQueue(
     // Pre-send thread verification for follow-ups: never send one we could not verify.
     if (gmail && lead.current_touch >= 1) {
       try {
-        const outcome = await syncInbound(gmail, lead, settings.sender_email);
+        const outcome = await syncInbound(gmail, lead, settings.sender_email, await firstSentAt([lead.id]));
         if (outcome === "REPLY") report.repliesDetected++;
         if (outcome === "BOUNCE") report.bounces++;
         if (outcome) continue;
       } catch (e) {
-        if (isGmailAuthError(e)) {
+        const rateLimited = isGmailRateLimitError(e);
+        if (!rateLimited && isGmailAuthError(e)) {
           report.notes.push("Gmail authorization failed — reconnect Gmail in Settings.");
           break;
         }
         report.failed.push({ leadId: lead.id, email: lead.email, error: `pre-send verification: ${(e as Error).message}` });
+        if (rateLimited) {
+          report.notes.push("Gmail rate limit reached during pre-send verification. Dispatch will retry on a later run.");
+          break;
+        }
         continue; // stays reserved for CLAIM_MINUTES, then retried
       }
     }
