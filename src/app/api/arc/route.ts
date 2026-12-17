@@ -1,9 +1,10 @@
 import type { NextRequest } from "next/server";
-import { ARC_MESSAGE_LIMIT, type ArcTurn } from "@/lib/arc";
+import { ARC_MESSAGE_LIMIT, type ArcMemoryCategory, type ArcTurn } from "@/lib/arc";
 import { UUID_RE } from "@/lib/utils";
 import { arcConfig } from "@/lib/server/arc/config";
 import { runArc } from "@/lib/server/arc/agent";
-import { defaultResume, downloadArcUpload, removeArcUpload, signedArcUpload } from "@/lib/server/arc/files";
+import { addMemory, deleteMemory, listMemories, VALID_MEMORY_CATEGORIES } from "@/lib/server/arc/brain";
+import { defaultResume, downloadArcUpload, removeArcUpload, saveResume, signedArcUpload } from "@/lib/server/arc/files";
 import { ArcInputError } from "@/lib/server/arc/model";
 import { createSession, deleteSession, getSendMode, history, listSessions, setSendMode } from "@/lib/server/arc/store";
 import { transcribeArcVoice } from "@/lib/server/arc/transcription";
@@ -36,7 +37,7 @@ function ownerRoute(action: (request: NextRequest) => Promise<Response>) {
 
 export const GET = ownerRoute(async request => {
   const requested = request.nextUrl.searchParams.get("session");
-  const [sessions, resume, sendMode] = await Promise.all([listSessions("web"), defaultResume(), getSendMode()]);
+  const [sessions, resume, sendMode, memories] = await Promise.all([listSessions("web"), defaultResume(), getSendMode(), listMemories()]);
   let activeSessionId: string | null = null;
   let turns: ArcTurn[] = [];
   if (requested === "new") {
@@ -52,6 +53,7 @@ export const GET = ownerRoute(async request => {
     turns,
     sessions,
     activeSessionId,
+    memories,
     resume: resume?.resume_name ?? null,
     mode: arcConfig.testRecipient() ? "pilot" : arcConfig.live() ? "live" : "draft",
     sendMode,
@@ -84,6 +86,31 @@ export const POST = ownerRoute(async request => {
     if (!target) return fail("Select a valid chat to delete.");
     await deleteSession("web", target);
     return ok({ deleted: target });
+  }
+  if (body.addMemory && typeof body.addMemory === "object") {
+    const rawCat = typeof body.addMemory.category === "string" ? body.addMemory.category : "note";
+    const category: ArcMemoryCategory = (VALID_MEMORY_CATEGORIES as readonly string[]).includes(rawCat) ? rawCat as ArcMemoryCategory : "note";
+    const title = typeof body.addMemory.title === "string" ? body.addMemory.title : "";
+    const content = typeof body.addMemory.content === "string" ? body.addMemory.content : "";
+    const memory = await addMemory({ category, title, content });
+    return ok({ memory });
+  }
+  if (typeof body.deleteMemory === "string") {
+    if (!UUID_RE.test(body.deleteMemory)) return fail("Select a valid memory to delete.");
+    await deleteMemory(body.deleteMemory);
+    return ok({ deleted: body.deleteMemory });
+  }
+  if (body.saveDefaultResume && typeof body.saveDefaultResume === "object") {
+    const path = typeof body.saveDefaultResume.path === "string" ? body.saveDefaultResume.path : "";
+    const name = typeof body.saveDefaultResume.name === "string" ? body.saveDefaultResume.name : "Resume.pdf";
+    if (!path || path.length > 60 || name.length > 200) return fail("Invalid résumé upload.");
+    try {
+      const file = await downloadArcUpload(path, name);
+      const saved = await saveResume(file, crypto.randomUUID(), true);
+      return ok({ resume: saved.resume_name });
+    } finally {
+      await removeArcUpload(path);
+    }
   }
   if (body.speech === true) {
     if (typeof body.id !== "string" || !UUID_RE.test(body.id)) return fail("Select an Arc reply to read aloud.");

@@ -1,17 +1,16 @@
 import "server-only";
-import { toPlainText, type RenderLinks } from "@/lib/render";
 import type { Lead, SystemSettings } from "@/lib/types";
 import { db } from "../db";
 import { leadQuery } from "../lead-query";
+import { buildArcBrain } from "./brain";
 import { arcConfig } from "./config";
 
 const ACTIVE_CAMPAIGN_STAGES = new Set(["LEAD_QUEUED", "OUTREACH_ACTIVE", "WARM_ENGAGED"]);
 
 export type OwnerContext = {
-  profile: string;
+  brain: string;
   approvedLinks: string[];
-  fullSignature: string;
-  shortSignature: string;
+  portfolioOrigin: string | null;
 };
 
 export type ResolvedContact = {
@@ -26,68 +25,27 @@ export function approvedLinksFrom(settings: SystemSettings): string[] {
     .filter((link): link is string => Boolean(link && /^https:\/\//i.test(link)));
 }
 
-export function formatArcSignature(settings: SystemSettings, full: boolean): string {
-  const short = settings.sender_name?.trim() || "Suman Debnath";
-  if (!full) return short;
-
-  const links: RenderLinks = {};
-  if (settings.portfolio_base_url && /^https:\/\//i.test(settings.portfolio_base_url)) {
-    links.tracked_portfolio_url = { href: settings.portfolio_base_url, direct: settings.portfolio_base_url, label: "Portfolio" };
+export function isApprovedArcUrl(url: string, approvedLinks: string[], portfolioOrigin: string | null): boolean {
+  const clean = url.replace(/[.,;:!?)]+$/, "");
+  if (approvedLinks.some(link => clean.toLowerCase().startsWith(link.replace(/\/$/, "").toLowerCase()))) return true;
+  if (portfolioOrigin) {
+    try {
+      return new URL(clean).origin.toLowerCase() === portfolioOrigin.toLowerCase();
+    } catch {
+      return false;
+    }
   }
-  if (settings.resume_url && /^https:\/\//i.test(settings.resume_url)) {
-    links.tracked_resume_url = { href: settings.resume_url, direct: settings.resume_url, label: "Résumé" };
-  }
-  if (settings.linkedin_url && /^https:\/\//i.test(settings.linkedin_url)) {
-    links.tracked_linkedin_url = { href: settings.linkedin_url, direct: settings.linkedin_url, label: "LinkedIn" };
-  }
-
-  const raw = settings.email_signature?.trim();
-  if (raw) return toPlainText(raw, links);
-
-  const linkLine = [
-    links.tracked_portfolio_url ? `Portfolio (${links.tracked_portfolio_url.direct})` : "",
-    links.tracked_resume_url ? `Résumé (${links.tracked_resume_url.direct})` : "",
-    links.tracked_linkedin_url ? `LinkedIn (${links.tracked_linkedin_url.direct})` : "",
-  ].filter(Boolean).join(" · ");
-  return linkLine ? `${short}\n${linkLine}` : short;
+  return false;
 }
 
 export async function loadOwnerContext(settings: SystemSettings): Promise<OwnerContext> {
-  const envProfile = arcConfig.profile();
   const approvedLinks = approvedLinksFrom(settings);
-  const fullSignature = formatArcSignature(settings, true);
-  const shortSignature = formatArcSignature(settings, false);
-
-  const parts: string[] = [];
-  if (envProfile) parts.push(envProfile);
-  if (settings.email_signature?.trim()) parts.push(`Signature identity:\n${fullSignature}`);
-
-  // Pull verified career positioning & voice from OOS Touch 1 templates so Arc never needs spoon-feeding.
-  try {
-    const res = await db().from("sequence_templates")
-      .select("role_track,subject_template,body_template")
-      .eq("touch_number", 1)
-      .eq("branch_variant", "STANDARD")
-      .limit(4);
-    if (!res.error && Array.isArray(res.data) && res.data.length) {
-      const summaries = res.data.map((row: { role_track: string; body_template: string }) => {
-        const clean = row.body_template
-          .replace(/\{\{[^}]+\}\}/g, "")
-          .replace(/\n{3,}/g, "\n\n")
-          .trim()
-          .slice(0, 700);
-        return `[${row.role_track}]\n${clean}`;
-      });
-      parts.push(`Verified OutreachOS owner background & voice:\n${summaries.join("\n\n")}`);
-    }
-  } catch { /* Unit tests or minimal DB fixtures may not expose sequence_templates. */ }
-
-  return {
-    profile: parts.join("\n\n").slice(0, 6500),
-    approvedLinks,
-    fullSignature,
-    shortSignature,
-  };
+  let portfolioOrigin: string | null = null;
+  if (settings.portfolio_base_url && /^https:\/\//i.test(settings.portfolio_base_url)) {
+    try { portfolioOrigin = new URL(settings.portfolio_base_url).origin; } catch { portfolioOrigin = null; }
+  }
+  const brain = await buildArcBrain(arcConfig.profile());
+  return { brain, approvedLinks, portfolioOrigin };
 }
 
 export async function findOosRecipients(query: string): Promise<ResolvedContact[]> {

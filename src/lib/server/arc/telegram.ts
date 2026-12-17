@@ -4,6 +4,7 @@ import { safeEqual } from "@/lib/session";
 import { env } from "../env";
 import { runArc } from "./agent";
 import { arcConfig } from "./config";
+import { richTextToTelegramHtml } from "./email-format";
 import { readArcFile } from "./files";
 import { ArcInputError } from "./model";
 
@@ -117,10 +118,28 @@ export async function receiveArcTelegram(update: Update) {
   if (/^\/arc\s*$/i.test(text)) {
     await telegramCall("sendMessage", { chat_id: message.chat.id, text: "Meet Arc ✨", reply_markup: { inline_keyboard: [[{ text: "Open Arc and meet your mascot", url: `${env.appBaseUrl()}/arc` }]] } }).catch(() => undefined);
   }
-  const draftText = draft ? `\n\nTo: ${draft.to}\nSubject: ${draft.subject}${draft.attachment ? `\nAttachment: ${draft.attachment}` : ""}\n\n${draft.body}` : "";
   const buttons: TgButton[][] = buildChoiceRows(turn.id, choices);
   for (const link of (links ?? []).slice(0, 3)) buttons.push([{ text: link.label.slice(0, 64), url: link.href.startsWith("/") ? `${env.appBaseUrl()}${link.href}` : link.href }]);
-  const reply = `${turn.reply.text}${draftText}`;
+
+  const useRichHtml = Boolean(draft?.richBody);
+  const draftPlain = draft ? `\n\nTo: ${draft.to}\nSubject: ${draft.subject}${draft.attachment ? `\nAttachment: ${draft.attachment}` : ""}\n\n${draft.body}` : "";
+  const draftRich = draft?.richBody ? `\n\nTo: ${draft.to}\nSubject: ${draft.subject}${draft.attachment ? `\nAttachment: ${draft.attachment}` : ""}\n\n${draft.richBody}` : "";
+  const htmlReply = useRichHtml ? richTextToTelegramHtml(`${turn.reply.text}${draftRich}`) : "";
+
+  if (useRichHtml && htmlReply.length <= 3900) {
+    try {
+      await telegramCall("sendMessage", {
+        chat_id: message.chat.id,
+        text: htmlReply,
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true },
+        ...(buttons.length ? { reply_markup: { inline_keyboard: buttons } } : {}),
+      });
+      return;
+    } catch { /* Fallback to plain text if Telegram rejects HTML formatting. */ }
+  }
+
+  const reply = `${turn.reply.text}${draftPlain}`;
   const parts = reply.match(/[\s\S]{1,3800}/gu) ?? [];
   for (const [index, part] of parts.entries()) await telegramCall("sendMessage", {
     chat_id: message.chat.id, text: part, link_preview_options: { is_disabled: true },

@@ -29,18 +29,40 @@ export type DispatchOutcome = {
 
 export function arcMime(draft: Draft, sender: { name: string; email: string }, id: string, file?: ArcFile): string {
   if (!EMAIL.test(draft.to) || !EMAIL.test(sender.email)) throw new ArcInputError("The sender or recipient address is invalid.");
-  const boundary = `arc_${id.replaceAll("-", "")}`;
+  const token = id.replaceAll("-", "");
+  const mixedBoundary = `arc_mix_${token}`;
+  const altBoundary = `arc_alt_${token}`;
   const b64 = (bytes: Buffer) => bytes.toString("base64").match(/.{1,76}/g)?.join("\r\n") || "";
-  const text = ["Content-Type: text/plain; charset=UTF-8", "Content-Transfer-Encoding: base64", "", b64(Buffer.from(draft.body))];
+  const plainPart = [
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    b64(Buffer.from(draft.body, "utf8")),
+  ];
+  const contentPart = draft.html
+    ? [
+      `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      "",
+      `--${altBoundary}`,
+      ...plainPart,
+      `--${altBoundary}`,
+      "Content-Type: text/html; charset=UTF-8",
+      "Content-Transfer-Encoding: base64",
+      "",
+      b64(Buffer.from(draft.html, "utf8")),
+      `--${altBoundary}--`,
+    ]
+    : plainPart;
+
   const headers = [
     `From: ${formatAddress(sender.email, sender.name)}`, `To: ${draft.to}`, `Subject: ${encodeHeader(draft.subject)}`,
     `Message-ID: ${rfcId(id, sender.email)}`, `Date: ${new Date().toUTCString()}`, "MIME-Version: 1.0",
   ];
   const body = file ? [
-    `Content-Type: multipart/mixed; boundary="${boundary}"`, "", `--${boundary}`, ...text, `--${boundary}`,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`, "", `--${mixedBoundary}`, ...contentPart, `--${mixedBoundary}`,
     "Content-Type: application/pdf", `Content-Disposition: attachment; filename="${file.name.replace(/[^a-z0-9 ._-]/gi, "_")}"`,
-    "Content-Transfer-Encoding: base64", "", b64(file.bytes), `--${boundary}--`,
-  ] : text;
+    "Content-Transfer-Encoding: base64", "", b64(file.bytes), `--${mixedBoundary}--`,
+  ] : contentPart;
   return Buffer.from([...headers, ...body, ""].join("\r\n")).toString("base64url");
 }
 
