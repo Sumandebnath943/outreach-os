@@ -8,12 +8,20 @@ import { readArcFile } from "./files";
 import { ArcInputError } from "./model";
 
 type TelegramFile = { file_id: string; file_size?: number; file_name?: string };
+type TelegramReplyRef = { text?: string; caption?: string };
 type TelegramMessage = {
-  chat: { id: number; type: string }; from?: { id: number }; text?: string; caption?: string;
-  photo?: TelegramFile[]; document?: TelegramFile;
+  message_id?: number;
+  chat: { id: number; type: string };
+  from?: { id: number };
+  text?: string;
+  caption?: string;
+  photo?: TelegramFile[];
+  document?: TelegramFile;
+  reply_to_message?: TelegramReplyRef;
 };
 type Update = {
-  update_id: number; message?: TelegramMessage;
+  update_id: number;
+  message?: TelegramMessage;
   callback_query?: { id: string; data?: string; from: { id: number }; message?: TelegramMessage };
 };
 
@@ -59,28 +67,59 @@ async function download(file: TelegramFile) {
   return readArcFile(Buffer.concat(chunks), file.file_name || "Telegram screenshot");
 }
 
+type TgButton = { text: string; callback_data?: string; url?: string };
+
+function buildChoiceRows(turnId: string, choices: string[] | undefined): TgButton[][] {
+  if (!choices?.length) return [];
+  const items: TgButton[] = choices.slice(0, 6).map((label, i) => ({ text: label.slice(0, 64), callback_data: `a:${turnId}:${i}` }));
+  // Put 2 short action buttons (e.g. "Send now" + "Discard") side-by-side for faster mobile tapping.
+  if (items.length === 2 && items.every(item => item.text.length <= 22)) return [items];
+  return items.map(item => [item]);
+}
+
 export async function receiveArcTelegram(update: Update) {
   if (!env.telegramBotToken() || !Number.isSafeInteger(update?.update_id)) return;
   const callback = update.callback_query;
   const message = callback ? callback.message : update.message;
   if (!message || !isArcTelegramOwner(message, callback?.from?.id)) return;
-  const selection = callback?.data?.match(/^a:([0-9a-f-]{36}):([0-2])$/);
+  const selection = callback?.data?.match(/^a:([0-9a-f-]{36}):([0-5])$/);
   if (callback && !selection) return;
-  if (callback) await telegramCall("answerCallbackQuery", { callback_query_id: callback.id }).catch(() => undefined);
+  if (callback) {
+    await telegramCall("answerCallbackQuery", { callback_query_id: callback.id, text: "Working…" }).catch(() => undefined);
+    if (message.message_id) {
+      void telegramCall("editMessageReplyMarkup", {
+        chat_id: message.chat.id,
+        message_id: message.message_id,
+        reply_markup: { inline_keyboard: [] },
+      }).catch(() => undefined);
+    }
+  }
   const choice = selection ? { id: selection[1], index: Number(selection[2]) } : undefined;
   const file = callback ? undefined : message.document || message.photo?.at(-1);
   const text = callback ? "" : (message.text || message.caption || "").slice(0, ARC_MESSAGE_LIMIT);
+  const replyToText = callback ? undefined : (message.reply_to_message?.text || message.reply_to_message?.caption || "").slice(0, 4000) || undefined;
   if (!text && !file && !choice) return;
-  const { turn, fresh } = await runArc({ channel: "telegram", requestKey: String(update.update_id), message: text, choice,
-    attachmentName: file?.file_name, file: file ? () => download(file) : undefined });
+
+  // Show typing indicator while Arc thinks or calls Gmail.
+  void telegramCall("sendChatAction", { chat_id: message.chat.id, action: "typing" }).catch(() => undefined);
+
+  const { turn, fresh } = await runArc({
+    channel: "telegram",
+    requestKey: String(update.update_id),
+    message: text,
+    choice,
+    replyToText,
+    attachmentName: file?.file_name,
+    file: file ? () => download(file) : undefined,
+  });
   if (!fresh || !turn.reply) return;
   const { draft, links, choices } = turn.reply;
   if (/^\/arc\s*$/i.test(text)) {
     await telegramCall("sendMessage", { chat_id: message.chat.id, text: "Meet Arc ✨", reply_markup: { inline_keyboard: [[{ text: "Open Arc and meet your mascot", url: `${env.appBaseUrl()}/arc` }]] } }).catch(() => undefined);
   }
   const draftText = draft ? `\n\nTo: ${draft.to}\nSubject: ${draft.subject}${draft.attachment ? `\nAttachment: ${draft.attachment}` : ""}\n\n${draft.body}` : "";
-  const buttons: { text: string; callback_data?: string; url?: string }[][] = (choices ?? []).map((label, i) => [{ text: label.slice(0, 80), callback_data: `a:${turn.id}:${i}` }]);
-  for (const link of (links ?? []).slice(0, 3)) buttons.push([{ text: link.label.slice(0, 80), url: link.href.startsWith("/") ? `${env.appBaseUrl()}${link.href}` : link.href }]);
+  const buttons: TgButton[][] = buildChoiceRows(turn.id, choices);
+  for (const link of (links ?? []).slice(0, 3)) buttons.push([{ text: link.label.slice(0, 64), url: link.href.startsWith("/") ? `${env.appBaseUrl()}${link.href}` : link.href }]);
   const reply = `${turn.reply.text}${draftText}`;
   const parts = reply.match(/[\s\S]{1,3800}/gu) ?? [];
   for (const [index, part] of parts.entries()) await telegramCall("sendMessage", {

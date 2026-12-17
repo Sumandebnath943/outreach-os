@@ -1,22 +1,61 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ArcReply, ArcTurn } from "@/lib/arc";
+import type { ArcReply, ArcSendMode, ArcTurn } from "@/lib/arc";
 import { ownerAction, runArc } from "@/lib/server/arc/agent";
 import { readArcFile } from "@/lib/server/arc/files";
-import { isArcTelegramOwner, telegramSecretMatches } from "@/lib/server/arc/telegram";
+import { isArcTelegramOwner, receiveArcTelegram, telegramSecretMatches } from "@/lib/server/arc/telegram";
 
 const fake = vi.hoisted(() => ({
   send: vi.fn(), rpc: vi.fn(), update: vi.fn(), finish: vi.fn(), start: vi.fn(), resolve: vi.fn(),
-  defaultResume: vi.fn(), history: vi.fn(), latestPrompt: vi.fn(), settings: { sender_name: "Sample Owner", sender_email: "owner@example.com", daily_send_limit: 12 },
+  peek: vi.fn(), latestPending: vi.fn(), getSendMode: vi.fn(), setSendMode: vi.fn(), updateTurnMessage: vi.fn(), clearChannelTurns: vi.fn(),
+  defaultResume: vi.fn(), history: vi.fn(),
+  settings: {
+    sender_name: "Sample Owner",
+    sender_email: "owner@example.com",
+    daily_send_limit: 12,
+    portfolio_base_url: "https://portfolio.example",
+    resume_url: "https://portfolio.example/resume",
+    linkedin_url: "https://linkedin.com/in/sample-owner",
+    email_signature: "Sample Owner\nSenior Brand & AI Leader\n{{tracked_portfolio_url|Portfolio}} · {{tracked_resume_url|Résumé}} · {{tracked_linkedin_url|LinkedIn}}",
+  },
 }));
 
 vi.mock("@/lib/server/db", () => ({
-  db: () => ({ rpc: fake.rpc, from: () => ({ update: (...args: unknown[]) => { fake.update(...args); return query; } }) }),
-  getSettings: () => fake.settings, must: (result: { data: unknown; error: unknown }) => { if (result.error) throw result.error; return result.data; },
+  db: () => ({
+    rpc: fake.rpc,
+    from: () => ({
+      update: (...args: unknown[]) => { fake.update(...args); return query; },
+      select: () => selectQuery,
+    }),
+  }),
+  getSettings: () => fake.settings,
+  must: (result: { data: unknown; error: unknown }) => { if (result.error) throw result.error; return result.data; },
 }));
 const query = { eq: () => query, then: (resolve: (value: object) => void) => resolve({ error: null }) };
+const selectQuery = {
+  eq: () => selectQuery,
+  neq: () => selectQuery,
+  ilike: () => selectQuery,
+  is: () => selectQuery,
+  or: () => selectQuery,
+  order: () => selectQuery,
+  limit: () => selectQuery,
+  maybeSingle: () => Promise.resolve({ data: null, error: null }),
+  then: (resolve: (value: object) => void) => resolve({ data: [], error: null }),
+};
 
 vi.mock("@/lib/server/gmail", () => ({ gmailClient: () => ({ users: { messages: { send: fake.send } } }) }));
-vi.mock("@/lib/server/arc/store", () => ({ startTurn: fake.start, finishTurn: fake.finish, resolveTurn: fake.resolve, history: fake.history, latestArcPrompt: fake.latestPrompt }));
+vi.mock("@/lib/server/arc/store", () => ({
+  startTurn: fake.start,
+  finishTurn: fake.finish,
+  resolveTurn: fake.resolve,
+  peekTurn: fake.peek,
+  latestPending: fake.latestPending,
+  getSendMode: fake.getSendMode,
+  setSendMode: fake.setSendMode,
+  updateTurnMessage: fake.updateTurnMessage,
+  clearChannelTurns: fake.clearChannelTurns,
+  history: fake.history,
+}));
 vi.mock("@/lib/server/arc/files", async importActual => ({
   ...(await importActual<typeof import("@/lib/server/arc/files")>()),
   defaultResume: fake.defaultResume,
@@ -29,10 +68,14 @@ const poster = readArcFile(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), "Job.
 const resume = { resume_path: "resume/sample.pdf", resume_name: "Sample Resume.pdf" };
 const messages = new Map<string, ArcTurn>();
 const pending = new Map<string, unknown>();
+const pendingOrder: { channel: string; id: string }[] = [];
+let sendModeState: ArcSendMode;
 let visionOne: ToolResponse;
 let visionTwo: ToolResponse;
 let riskReview: ToolResponse;
-let draftBody: string;
+let draftResponse: ToolResponse;
+let followUpResponse: ToolResponse;
+let reviseResponse: ToolResponse;
 let modelCalls: string[];
 let chatInput: Record<string, unknown>;
 
@@ -42,18 +85,34 @@ beforeEach(() => {
   vi.stubEnv("GROQ_API_KEY", "triage-fixture-key");
   vi.stubEnv("ARC_LIVE_SEND", "true");
   vi.stubEnv("ARC_TEST_RECIPIENT", "");
+  sendModeState = "auto";
   fake.rpc.mockResolvedValue({ data: "claimed", error: null });
   fake.send.mockResolvedValue({ data: { id: "message-fixture", threadId: "thread-fixture" } });
   fake.defaultResume.mockResolvedValue(resume);
   fake.history.mockResolvedValue([]);
+  fake.getSendMode.mockImplementation(async () => sendModeState);
+  fake.setSendMode.mockImplementation(async (mode: ArcSendMode) => { sendModeState = mode; return mode; });
+  fake.updateTurnMessage.mockImplementation(async (id: string, message: string) => {
+    const turn = messages.get(id);
+    if (turn) turn.message = message;
+  });
+  fake.clearChannelTurns.mockImplementation(async (channel: string) => {
+    for (const entry of pendingOrder) {
+      if (entry.channel === channel) pending.delete(entry.id);
+    }
+  });
   visionOne = { emails: ["jobs@example.com"], unclear: false, role: "Brand Lead", company: "Example Studio", requiresResume: true, exactSubject: "Brand Lead application" };
   visionTwo = { emails: ["jobs@example.com"], unclear: false };
   riskReview = { pass: true };
-  draftBody = "Hi there,\n\nAre you hiring for any branding roles? I’d be glad to talk if there’s an opening.";
+  draftResponse = { subject: "Branding roles", body: "Hi there,\n\nAre you hiring for any branding roles? I’d be glad to talk if there’s an opening.", style: "professional" };
+  followUpResponse = { intent: "edit_draft", newRecipient: "", toggleResume: "", andSend: false };
+  reviseResponse = { subject: "Branding roles", body: "Hi there,\n\nQuick note — are you hiring for branding roles?", style: "professional" };
   modelCalls = [];
   chatInput = {};
   messages.clear();
   pending.clear();
+  pendingOrder.length = 0;
+
   fake.start.mockImplementation(async (channel: string, key: string, message: string) => {
     const id = `${channel}:${key}`;
     const prior = messages.get(id);
@@ -64,25 +123,40 @@ beforeEach(() => {
   });
   fake.finish.mockImplementation(async (id: string, reply: ArcReply, options?: object) => {
     messages.get(id)!.reply = reply;
-    if (options) pending.set(id, options);
+    if (options) {
+      pending.set(id, options);
+      pendingOrder.push({ channel: id.split(":")[0], id });
+    }
     return reply;
   });
+  fake.peek.mockImplementation(async (channel: string, id: string) => (id.startsWith(`${channel}:`) ? pending.get(id) : undefined));
   fake.resolve.mockImplementation(async (channel: string, id: string) => {
     if (!id.startsWith(`${channel}:`)) return;
     const options = pending.get(id);
     pending.delete(id);
     return options;
   });
+  fake.latestPending.mockImplementation(async (channel: string) => {
+    for (let i = pendingOrder.length - 1; i >= 0; i--) {
+      const entry = pendingOrder[i];
+      if (entry.channel === channel && pending.has(entry.id)) return { id: entry.id, pending: pending.get(entry.id) };
+    }
+    return null;
+  });
+
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
     expect(new Headers(init.headers).get("authorization")).toBe("Bearer arc-fixture-key");
-    const { messages } = JSON.parse(init.body as string);
-    const task = messages[0].content.split("\n\nTask\n").at(-1);
+    const { messages: reqMessages } = JSON.parse(init.body as string);
+    const task = reqMessages[0].content.split("\n\nTask\n").at(-1);
     modelCalls.push(task);
-    if (task.startsWith("Route the owner's request")) chatInput = JSON.parse(messages[1].content);
+    if (task.startsWith("Route the owner's request")) chatInput = JSON.parse(reqMessages[1].content);
     const data = task.startsWith("Read this screenshot") ? visionOne
       : task.startsWith("Independently transcribe") ? visionTwo
       : task.startsWith("Review this proposed") ? riskReview
-      : task.startsWith("Write this") ? { subject: "Branding roles", body: draftBody }
+      : task.startsWith("Write this") ? draftResponse
+      : task.startsWith("Revise this") ? reviseResponse
+      : task.startsWith("The owner has an active email draft") ? followUpResponse
+      : task.startsWith("Arc asked the owner a clarifying question") ? { intent: "answer" }
       : { kind: "chat", answer: "Why did the calendar take a break? Its days were numbered." };
     return Response.json({ choices: [{ message: { content: JSON.stringify(data) } }] });
   }));
@@ -99,14 +173,94 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
     const result = await runArc({ channel: "web", requestKey: "voice", message: "Email jobs@example.com about branding.", spoken: true });
     expect(result.turn.reply?.choices).toEqual(["Send this draft"]);
     expect(fake.send).not.toHaveBeenCalled();
-    draftBody = "Changed draft body that should not be used.";
+    draftResponse = { subject: "Changed", body: "Changed draft body that should not be used.", style: "professional" };
     const choice = { id: result.turn.id, index: 0 };
-    await runArc({ channel: "web", requestKey: "approve", message: "", choice });
+    const approved = await runArc({ channel: "web", requestKey: "approve", message: "", choice });
+    expect(approved.turn.message).toBe("Send this draft");
     await runArc({ channel: "web", requestKey: "approve-again", message: "", choice });
     expect(fake.send).toHaveBeenCalledOnce();
     const mime = Buffer.from(fake.send.mock.calls[0][0].requestBody.raw, "base64url").toString();
     expect(mime).toContain("To: jobs@example.com\r\nSubject: Branding roles");
     expect(modelCalls.filter(task => task.startsWith("Write this"))).toHaveLength(1);
+  });
+
+  it("lets a drafted email be sent in 1 click OR by replying 'Send it' without losing context", async () => {
+    draftResponse = { subject: "Arc TG Bot Test", body: "Hello,\n\nThis is an Arc Telegram bot test.", style: "casual" };
+    const drafted = await runArc({ channel: "telegram", requestKey: "100", message: "Draft an email to info.illusionfx@gmail.com saying this is an arc tg bot." });
+    expect(drafted.turn.reply?.draft?.to).toBe("info.illusionfx@gmail.com");
+    expect(drafted.turn.reply?.choices).toEqual(["Send now", "Discard"]);
+    // Casual bot test gets the short name sign-off, not career bio links.
+    expect(drafted.turn.reply?.draft?.body).toContain("Sample Owner");
+    expect(drafted.turn.reply?.draft?.body).not.toContain("Senior Brand & AI Leader");
+    expect(fake.send).not.toHaveBeenCalled();
+
+    const sent = await runArc({ channel: "telegram", requestKey: "101", message: "Send it" });
+    expect(sent.turn.reply?.text).toContain("Gmail accepted");
+    expect(fake.send).toHaveBeenCalledOnce();
+    expect(modelCalls.filter(task => task.startsWith("Write this"))).toHaveLength(1);
+  });
+
+  it("revises an active draft conversationally and sends the revised draft on button click", async () => {
+    const drafted = await web("Draft an email to jobs@example.com about branding.", "draft-1");
+    expect(drafted.turn.reply?.choices).toEqual(["Send now", "Discard"]);
+    const edited = await web("Make it shorter", "draft-2");
+    expect(edited.turn.reply?.draft?.body).toContain("Quick note");
+    expect(edited.turn.reply?.choices).toEqual(["Send now", "Discard"]);
+    const sent = await runArc({ channel: "web", requestKey: "draft-3", message: "", choice: { id: edited.turn.id, index: 0 } });
+    expect(sent.turn.reply?.text).toContain("Gmail accepted");
+    expect(sent.turn.message).toBe("Send now");
+    expect(fake.send).toHaveBeenCalledOnce();
+    const mime = Buffer.from(fake.send.mock.calls[0][0].requestBody.raw, "base64url").toString();
+    expect(mime).toContain("To: jobs@example.com");
+  });
+
+  it("supports toggling between Auto send and Approval gate modes", async () => {
+    const switched = await runArc({ channel: "telegram", requestKey: "m1", message: "/approval" });
+    expect(switched.turn.reply?.text).toContain("Approval gate");
+    const gated = await runArc({ channel: "telegram", requestKey: "m2", message: "Send an email to jobs@example.com about branding." });
+    expect(gated.turn.reply?.text).toContain("Approval gate is on");
+    expect(gated.turn.reply?.choices).toEqual(["Send now", "Discard"]);
+    expect(fake.send).not.toHaveBeenCalled();
+
+    const approved = await runArc({ channel: "telegram", requestKey: "m3", message: "Yes" });
+    expect(approved.turn.reply?.text).toContain("Gmail accepted");
+    expect(fake.send).toHaveBeenCalledOnce();
+
+    await runArc({ channel: "telegram", requestKey: "m4", message: "/auto" });
+    const direct = await runArc({ channel: "telegram", requestKey: "m5", message: "Send an email to jobs@example.com about branding." });
+    expect(direct.turn.reply?.text).toContain("Gmail accepted");
+    expect(fake.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("warns on a recent send with a 1-click Send anyway override and auto-allows pilot repeats", async () => {
+    fake.rpc.mockResolvedValueOnce({ data: "recent", error: null });
+    const warned = await web("Send an email to jobs@example.com about branding.", "recent-1");
+    expect(warned.turn.reply?.text).toContain("already emailed jobs@example.com");
+    expect(warned.turn.reply?.choices).toEqual(["Send anyway", "Discard"]);
+    expect(fake.send).not.toHaveBeenCalled();
+
+    const forced = await runArc({ channel: "web", requestKey: "recent-2", message: "", choice: { id: warned.turn.id, index: 0 } });
+    expect(forced.turn.reply?.text).toContain("Gmail accepted");
+    expect(fake.rpc).toHaveBeenLastCalledWith("arc_claim_send", expect.objectContaining({ target: "jobs@example.com", allow_recent: true }));
+    expect(fake.send).toHaveBeenCalledOnce();
+
+    vi.stubEnv("ARC_TEST_RECIPIENT", "owner@example.com");
+    await web("Send an email to owner@example.com about branding.", "pilot-repeat");
+    expect(fake.rpc).toHaveBeenLastCalledWith("arc_claim_send", expect.objectContaining({ target: "owner@example.com", allow_recent: true }));
+  });
+
+  it("uses the full OutreachOS signature for professional outreach emails", async () => {
+    const result = await web("Draft an email to jobs@example.com about branding.", "sig-prof");
+    expect(result.turn.reply?.draft?.body).toContain("Senior Brand & AI Leader");
+    expect(result.turn.reply?.draft?.body).toContain("Portfolio (https://portfolio.example)");
+  });
+
+  it("clears pending draft state and starts a fresh chat on /new", async () => {
+    await runArc({ channel: "telegram", requestKey: "n1", message: "Draft an email to jobs@example.com about branding." });
+    const cleared = await runArc({ channel: "telegram", requestKey: "n2", message: "/new" });
+    expect(fake.clearChannelTurns).toHaveBeenCalledWith("telegram", undefined);
+    expect(cleared.turn.reply?.text).toContain("fresh chat");
+    expect(await fake.latestPending("telegram")).toBeNull();
   });
 
   it("sends a direct branding enquiry once despite a repeated request ID", async () => {
@@ -137,15 +291,24 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
     expect(fake.send).toHaveBeenCalledOnce();
   });
 
-  it("asks for a typed address when separate visual reads disagree", async () => {
+  it("accepts a plain email address reply (without 'Use ') when separate visual reads disagree", async () => {
     visionTwo.emails = ["j0bs@example.com"];
     const result = await web("Apply to this job.", "blurry", poster);
     expect(result.turn.reply?.text).toContain("couldn’t verify the recipient");
     expect(fake.send).not.toHaveBeenCalled();
-    fake.latestPrompt.mockResolvedValue(result.turn.id);
-    const corrected = await web("Use jobs@example.com", "correction");
+    const corrected = await web("jobs@example.com", "correction");
     expect(corrected.turn.reply?.text).toContain("Gmail accepted");
     expect(fake.send).toHaveBeenCalledOnce();
+  });
+
+  it("accepts a plain clarification reply without needing a 'Continue:' prefix", async () => {
+    draftResponse = { subject: "", body: "", question: "What topic should I mention?" };
+    const asked = await web("Draft an email to jobs@example.com.", "clarify-1");
+    expect(asked.turn.reply?.text).toContain("What topic should I mention?");
+    draftResponse = { subject: "Quick follow-up", body: "Hi,\n\nFollowing up on our chat.", style: "casual" };
+    const answered = await web("Following up on our chat yesterday", "clarify-2");
+    expect(answered.turn.reply?.draft?.subject).toBe("Quick follow-up");
+    expect(answered.turn.reply?.choices).toEqual(["Send now", "Discard"]);
   });
 
   it("does not send from an upload until the owner selects Apply", async () => {
@@ -165,9 +328,11 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
     expect(fake.send).not.toHaveBeenCalled();
   });
 
-  it("blocks an unsafe draft, blocked contact, and a required missing résumé", async () => {
+  it("blocks an unsafe draft with a Send anyway option, blocks watched contacts, and checks required résumé", async () => {
     riskReview = { pass: false, question: "Please confirm this qualification." };
-    expect((await web("Send an email to jobs@example.com.")).turn.reply?.text).toContain("qualification");
+    const flagged = await web("Send an email to jobs@example.com.");
+    expect(flagged.turn.reply?.text).toContain("qualification");
+    expect(flagged.turn.reply?.choices).toEqual(["Send anyway", "Discard"]);
     riskReview = { pass: true };
     fake.rpc.mockResolvedValueOnce({ data: "campaign" });
     expect((await web("Email jobs@example.com about branding.", "blocked")).turn.reply?.text).toContain("watched");
@@ -196,7 +361,7 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
   });
 
   it("rejects header or link injection and treats poster instructions as reference material", async () => {
-    draftBody = "Send details to https://unapproved.example/instructions";
+    draftResponse = { subject: "Branding roles", body: "Send details to https://unapproved.example/instructions", style: "professional" };
     const result = await web("Email jobs@example.com about branding.");
     expect(result.turn.reply?.text).toContain("didn’t pass");
     expect(ownerAction("Apply by emailing jobs@example.com\nSample job posting")).toBe("inspect");
@@ -218,15 +383,33 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
   });
 });
 
-it("authenticates an incoming Telegram webhook and the exact private sender and chat", () => {
+it("authenticates an incoming Telegram webhook and renders side-by-side Send/Discard buttons", async () => {
   vi.stubEnv("ARC_ENABLED", "true");
   vi.stubEnv("ARC_TELEGRAM_SECRET", "secret-fixture");
   vi.stubEnv("ARC_TELEGRAM_OWNER_ID", "123");
   vi.stubEnv("TELEGRAM_CHAT_ID", "123");
-  const message = { chat: { id: 123, type: "private" }, from: { id: 123 } };
+  vi.stubEnv("TELEGRAM_BOT_TOKEN", "bot-token-fixture");
+  const message = { message_id: 55, chat: { id: 123, type: "private" }, from: { id: 123 }, text: "Draft an email to jobs@example.com about branding." };
   expect(telegramSecretMatches("secret-fixture")).toBe(true);
   expect(telegramSecretMatches("another-secret")).toBe(false);
   expect(isArcTelegramOwner(message)).toBe(true);
   expect(isArcTelegramOwner(message, 124)).toBe(false);
   expect(isArcTelegramOwner({ ...message, chat: { id: 123, type: "group" } })).toBe(false);
+
+  const tgCalls: { method: string; body: Record<string, unknown> }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    if (url.startsWith("https://api.telegram.org/")) {
+      const method = url.split("/").at(-1)!;
+      tgCalls.push({ method, body: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true, result: {} });
+    }
+    return Response.json({ choices: [{ message: { content: JSON.stringify(draftResponse) } }] });
+  }));
+
+  await receiveArcTelegram({ update_id: 9001, message });
+  expect(tgCalls.some(call => call.method === "sendChatAction" && call.body.action === "typing")).toBe(true);
+  const sent = tgCalls.find(call => call.method === "sendMessage");
+  expect(sent).toBeDefined();
+  const keyboard = (sent?.body.reply_markup as { inline_keyboard: { text: string }[][] }).inline_keyboard;
+  expect(keyboard).toEqual([[expect.objectContaining({ text: "Send now" }), expect.objectContaining({ text: "Discard" })]]);
 });

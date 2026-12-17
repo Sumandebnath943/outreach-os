@@ -1,5 +1,7 @@
 export type ArcChannel = "web" | "telegram";
+export type ArcSendMode = "auto" | "approval";
 export type ArcLink = { label: string; href: string };
+export type ArcSession = { id: string; title: string; updatedAt: string; legacy?: boolean };
 export type ArcReply = {
   text: string;
   conversation?: true;
@@ -8,7 +10,7 @@ export type ArcReply = {
   choices?: string[];
   draft?: { to: string; subject: string; body: string; attachment?: string };
 };
-export type ArcTurn = { id: string; message: string; reply: ArcReply | null };
+export type ArcTurn = { id: string; message: string; reply: ArcReply | null; sessionId?: string | null };
 
 export const ARC_FILE_LIMIT = 8 * 1024 * 1024;
 export const ARC_IMAGE_TYPES = ["image/jpeg", "image/png"];

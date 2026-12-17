@@ -20,15 +20,18 @@ function release(session: Session) {
   void session.context.close().catch(() => undefined);
 }
 
-export function useArcVoiceChat({ onTurn, stopPlayback }: {
+export function useArcVoiceChat({ onTurn, stopPlayback, getSessionId }: {
   onTurn: (turn: ArcTurn) => Promise<void>;
   stopPlayback: () => void;
+  getSessionId?: () => string | null;
 }) {
   const [phase, setPhase] = useState<ArcVoicePhase>("off");
   const [error, setError] = useState("");
   const active = useRef<Session | null>(null);
   const currentStopPlayback = useRef(stopPlayback);
+  const currentGetSessionId = useRef(getSessionId);
   useEffect(() => { currentStopPlayback.current = stopPlayback; }, [stopPlayback]);
+  useEffect(() => { currentGetSessionId.current = getSessionId; }, [getSessionId]);
 
   function stop() {
     const session = active.current;
@@ -108,9 +111,12 @@ export function useArcVoiceChat({ onTurn, stopPlayback }: {
         setPhase("processing");
         setError("");
         try {
+          const activeSession = currentGetSessionId.current?.();
+          const headers: Record<string, string> = { "Content-Type": "audio/wav", "X-Arc-Turn-Id": crypto.randomUUID() };
+          if (activeSession) headers["X-Arc-Session-Id"] = activeSession;
           const response = await fetch("/api/arc", {
             method: "POST",
-            headers: { "Content-Type": "audio/wav", "X-Arc-Turn-Id": crypto.randomUUID() },
+            headers,
             body: encodeArcVoiceWav(turn, session.context.sampleRate),
             signal: session.abort.signal,
           });
@@ -145,9 +151,22 @@ export function useArcVoiceChat({ onTurn, stopPlayback }: {
     } catch (reason) {
       if (active.current !== session) return;
       stop();
-      setError(reason instanceof DOMException && reason.name === "NotAllowedError"
-        ? "Allow microphone access in your browser to start voice chat."
-        : "Arc couldn’t open the microphone. Check your audio device and try again.");
+      if (reason instanceof DOMException && reason.name === "NotAllowedError") {
+        let permState: PermissionState | null = null;
+        try {
+          if (navigator.permissions?.query) {
+            const status = await navigator.permissions.query({ name: "microphone" as PermissionName });
+            permState = status.state;
+          }
+        } catch { /* Permissions API optional across browsers */ }
+        setError(permState === "denied"
+          ? "Microphone is blocked for this site. Click the site-settings icon beside the URL bar, set Microphone to Allow, and reload."
+          : "Microphone access was blocked by the browser or OS. Allow microphone access in your browser site settings (and Windows Privacy → Microphone), then try again.");
+      } else if (reason instanceof DOMException && reason.name === "NotFoundError") {
+        setError("No microphone was detected on this device. Connect a microphone and try again.");
+      } else {
+        setError("Arc couldn’t open the microphone. Check your audio device and try again.");
+      }
     }
   }
 

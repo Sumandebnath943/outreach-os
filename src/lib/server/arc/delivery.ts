@@ -1,5 +1,6 @@
 import "server-only";
 import type { gmail_v1 } from "@googleapis/gmail";
+import { formatInTimeZone } from "date-fns-tz";
 import type { ArcReply } from "@/lib/arc";
 import { effectiveDailyLimit } from "@/lib/funnel";
 import { startOfTodayIn } from "@/lib/schedule";
@@ -20,6 +21,11 @@ export function addresses(text: string): string[] {
 }
 
 type Draft = NonNullable<ArcReply["draft"]>;
+
+export type DispatchOutcome = {
+  reply: ArcReply;
+  status: "sent" | "recent" | "pilot" | "draft_mode" | "blocked" | "error";
+};
 
 export function arcMime(draft: Draft, sender: { name: string; email: string }, id: string, file?: ArcFile): string {
   if (!EMAIL.test(draft.to) || !EMAIL.test(sender.email)) throw new ArcInputError("The sender or recipient address is invalid.");
@@ -46,7 +52,8 @@ const BLOCK: Record<string, string> = {
   duplicate: "This request already has a send record. Check Arc email history.",
   blocked: "This address is on the OutreachOS suppression list.",
   campaign: "This address is blocked or is watched by the OutreachOS campaign. Check its lead record before contacting it.",
-  recent: "Arc already attempted an email to this address recently. Check Arc email history before asking again.",
+  inflight: "An earlier email to this address is still pending Gmail confirmation. Check Arc email history before trying again.",
+  recent: "You already emailed this address within the last 24 hours.",
   arc_limit: "Arc has reached its daily send limit.",
   mailbox_limit: "The mailbox has reached its OutreachOS daily sending allowance.",
 };
@@ -55,23 +62,84 @@ function gmailLink(thread: string) {
   return `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(thread)}`;
 }
 
-export async function dispatch(id: string, draft: Draft, resume: Resume | null): Promise<ArcReply> {
+async function latestSendTo(recipient: string): Promise<{ subject: string; created_at: string; state: string } | null> {
+  try {
+    const res = await db().from("arc_sends")
+      .select("subject,created_at,state")
+      .eq("recipient", recipient)
+      .neq("state", "failed")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    return res.error ? null : (res.data as { subject: string; created_at: string; state: string } | null);
+  } catch {
+    return null;
+  }
+}
+
+export async function dispatch(
+  id: string,
+  draft: Draft,
+  resume: Resume | null,
+  options: { allowRecent?: boolean } = {},
+): Promise<DispatchOutcome> {
   const pilot = arcConfig.testRecipient();
   if (pilot ? draft.to !== pilot : !arcConfig.live()) {
-    return { text: pilot ? "Pilot mode allows email only to the configured test inbox. Here’s your draft." : "Live sending is disabled. Here’s your draft.", draft };
+    return {
+      status: pilot ? "pilot" : "draft_mode",
+      reply: {
+        text: pilot
+          ? `Pilot mode only allows sending to ${pilot}. Here’s your draft.`
+          : "Live sending is disabled. Here’s your draft.",
+        draft,
+      },
+    };
   }
   const settings = await getSettings();
   const gmail = gmailClient(settings);
-  if (!gmail) return { text: "Connect Gmail before sending. Here’s your draft.", draft };
+  if (!gmail) return { status: "blocked", reply: { text: "Connect Gmail before sending. Here’s your draft.", draft } };
   const attachment = resume ? await loadResume(resume) : undefined;
   const raw = arcMime(draft, { name: settings.sender_name, email: settings.sender_email }, id, attachment);
   const timezone = env.ownerTimezone();
-  const claim = must(await db().rpc("arc_claim_send", {
+  const allowRecent = Boolean(options.allowRecent || (pilot && draft.to === pilot));
+  const rpcArgs = {
     turn_id: id, target: draft.to, title: draft.subject, filename: attachment?.name ?? null,
     message_id: rfcId(id, settings.sender_email), day_start: startOfTodayIn(timezone).toISOString(),
     arc_limit: Math.floor(arcConfig.dailyLimit()), mailbox_limit: effectiveDailyLimit(settings, new Date(), timezone).cap,
-  }), "claim Arc send") as string;
-  if (claim !== "claimed") return { text: BLOCK[claim] || "Arc could not reserve a send. Here’s your draft.", draft };
+    ...(allowRecent ? { allow_recent: true } : {}),
+  };
+  let claimRes = await db().rpc("arc_claim_send", rpcArgs);
+  // Pre-migration-018 fallback: retry without allow_recent if Postgres hasn't been migrated yet.
+  if (claimRes.error && allowRecent && /allow_recent|PGRST202/i.test(`${claimRes.error.code ?? ""} ${claimRes.error.message ?? ""}`)) {
+    const legacyArgs = { ...rpcArgs };
+    delete (legacyArgs as { allow_recent?: boolean }).allow_recent;
+    claimRes = await db().rpc("arc_claim_send", legacyArgs);
+    if (!claimRes.error && claimRes.data === "recent") {
+      return {
+        status: "blocked",
+        reply: {
+          text: "Arc already emailed this address within the last 24 hours. Apply migration 018 in Supabase to allow repeat sends (including to your pilot inbox).",
+          draft,
+        },
+      };
+    }
+  }
+  const claim = must(claimRes, "claim Arc send") as string;
+  if (claim === "recent") {
+    const prior = await latestSendTo(draft.to);
+    const when = prior ? formatInTimeZone(prior.created_at, timezone, "dd MMM, HH:mm zzz") : "within the last 24 hours";
+    const priorNote = prior?.subject ? ` (“${prior.subject}”)` : "";
+    return {
+      status: "recent",
+      reply: {
+        text: `You already emailed ${draft.to} on ${when}${priorNote}. Send this email anyway?`,
+        draft,
+      },
+    };
+  }
+  if (claim !== "claimed") {
+    return { status: "blocked", reply: { text: BLOCK[claim] || "Arc could not reserve a send. Here’s your draft.", draft } };
+  }
 
   let sent: gmail_v1.Schema$Message;
   try {
@@ -82,12 +150,23 @@ export async function dispatch(id: string, draft: Draft, resume: Resume | null):
     const status = (error as { response?: { status?: number } })?.response?.status;
     const rejected = status !== undefined && [400, 401, 403, 404, 413, 429].includes(status);
     await db().from("arc_sends").update({ state: rejected ? "failed" : "unknown" }).eq("id", id).eq("state", "sending");
-    return { text: rejected ? "Gmail rejected the send. Your draft is available here." : "Gmail acceptance is unknown. Arc will check Sent when you ask for Arc email history. It will not retry this send automatically.", draft };
+    return {
+      status: "error",
+      reply: {
+        text: rejected
+          ? "Gmail rejected the send. Your draft is still here if you want to edit or retry."
+          : "Gmail acceptance is unknown. Arc will check Sent when you ask for Arc email history. It will not retry this send automatically.",
+        draft,
+      },
+    };
   }
   const stored = await db().from("arc_sends").update({ state: "sent", gmail_id: sent.id, gmail_thread: sent.threadId, accepted_at: new Date().toISOString() }).eq("id", id);
   return {
-    text: `Gmail accepted the email to ${draft.to}.\nSubject: ${draft.subject}${attachment ? `\nAttached: ${attachment.name}` : ""}${stored.error ? "\nThe receipt could not be saved. Check Gmail before trying again." : ""}`,
-    links: [{ label: "Open in Gmail", href: gmailLink(sent.threadId!) }],
+    status: "sent",
+    reply: {
+      text: `Gmail accepted the email to ${draft.to}.\nSubject: ${draft.subject}${attachment ? `\nAttached: ${attachment.name}` : ""}${stored.error ? "\nThe receipt could not be saved. Check Gmail before trying again." : ""}`,
+      links: [{ label: "Open in Gmail", href: gmailLink(sent.threadId!) }],
+    },
   };
 }
 

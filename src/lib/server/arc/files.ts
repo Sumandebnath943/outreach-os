@@ -38,7 +38,8 @@ export async function removeArcUpload(path: string) {
 }
 
 export async function defaultResume(): Promise<Resume | null> {
-  return must(await db().from("arc_profile").select("resume_path,resume_name").eq("id", 1).maybeSingle(), "load Arc résumé") as Resume | null;
+  const row = must(await db().from("arc_profile").select("resume_path,resume_name").eq("id", 1).maybeSingle(), "load Arc résumé") as { resume_path: string | null; resume_name: string | null } | null;
+  return row?.resume_path && row.resume_name ? { resume_path: row.resume_path, resume_name: row.resume_name } : null;
 }
 
 export async function saveResume(file: ArcFile, path: string, makeDefault: boolean): Promise<Resume> {

@@ -1,11 +1,11 @@
 import type { NextRequest } from "next/server";
-import { ARC_MESSAGE_LIMIT } from "@/lib/arc";
+import { ARC_MESSAGE_LIMIT, type ArcTurn } from "@/lib/arc";
 import { UUID_RE } from "@/lib/utils";
 import { arcConfig } from "@/lib/server/arc/config";
 import { runArc } from "@/lib/server/arc/agent";
 import { defaultResume, downloadArcUpload, removeArcUpload, signedArcUpload } from "@/lib/server/arc/files";
 import { ArcInputError } from "@/lib/server/arc/model";
-import { history } from "@/lib/server/arc/store";
+import { createSession, deleteSession, getSendMode, history, listSessions, setSendMode } from "@/lib/server/arc/store";
 import { transcribeArcVoice } from "@/lib/server/arc/transcription";
 import { speakArcTurn } from "@/lib/server/arc/voice";
 import { fail, ok } from "@/lib/server/http";
@@ -13,6 +13,12 @@ import { isSignedIn } from "@/middleware";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 90;
+
+function validSessionParam(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (value === "legacy" || UUID_RE.test(value)) return value;
+  return null;
+}
 
 function ownerRoute(action: (request: NextRequest) => Promise<Response>) {
   return async (request: NextRequest) => {
@@ -28,9 +34,29 @@ function ownerRoute(action: (request: NextRequest) => Promise<Response>) {
   };
 }
 
-export const GET = ownerRoute(async () => {
-  const [turns, resume] = await Promise.all([history("web"), defaultResume()]);
-  return ok({ turns, resume: resume?.resume_name ?? null, mode: arcConfig.testRecipient() ? "pilot" : arcConfig.live() ? "live" : "draft", puckVoice: Boolean(arcConfig.speechKey()) });
+export const GET = ownerRoute(async request => {
+  const requested = request.nextUrl.searchParams.get("session");
+  const [sessions, resume, sendMode] = await Promise.all([listSessions("web"), defaultResume(), getSendMode()]);
+  let activeSessionId: string | null = null;
+  let turns: ArcTurn[] = [];
+  if (requested === "new") {
+    activeSessionId = null;
+    turns = [];
+  } else {
+    const valid = validSessionParam(requested);
+    const chosen = (valid && sessions.some(s => s.id === valid) ? valid : sessions[0]?.id) ?? null;
+    activeSessionId = chosen;
+    turns = chosen ? await history("web", 40, chosen) : await history("web", 40);
+  }
+  return ok({
+    turns,
+    sessions,
+    activeSessionId,
+    resume: resume?.resume_name ?? null,
+    mode: arcConfig.testRecipient() ? "pilot" : arcConfig.live() ? "live" : "draft",
+    sendMode,
+    puckVoice: Boolean(arcConfig.speechKey()),
+  });
 });
 
 export const POST = ownerRoute(async request => {
@@ -39,11 +65,26 @@ export const POST = ownerRoute(async request => {
     if (!id || !UUID_RE.test(id)) return fail("Start a voice turn in Arc first.");
     const message = await transcribeArcVoice(request);
     if (!message || request.signal.aborted) return new Response(null, { status: 204 });
-    const { turn } = await runArc({ channel: "web", requestKey: id, message, spoken: true });
+    let sessionId = validSessionParam(request.headers.get("x-arc-session-id"));
+    if (!sessionId) {
+      const created = await createSession("web", message);
+      sessionId = created?.id ?? null;
+    }
+    const { turn } = await runArc({ channel: "web", requestKey: id, message, sessionId, spoken: true });
     return ok(turn, { status: turn.reply ? 200 : 202 });
   }
   const body = await request.json().catch(() => null);
   if (!body || typeof body !== "object" || Array.isArray(body)) return fail("Send an Arc request as JSON.");
+  if (body.setSendMode === "auto" || body.setSendMode === "approval") {
+    const sendMode = await setSendMode(body.setSendMode);
+    return ok({ sendMode });
+  }
+  if (typeof body.deleteSession === "string") {
+    const target = validSessionParam(body.deleteSession);
+    if (!target) return fail("Select a valid chat to delete.");
+    await deleteSession("web", target);
+    return ok({ deleted: target });
+  }
   if (body.speech === true) {
     if (typeof body.id !== "string" || !UUID_RE.test(body.id)) return fail("Select an Arc reply to read aloud.");
     return speakArcTurn(body.id, request.signal);
@@ -58,11 +99,30 @@ export const POST = ownerRoute(async request => {
     || (path != null && (typeof path !== "string" || path.length > 60 || typeof name !== "string" || name.length > 200))
     || (choice != null && (typeof choice.id !== "string" || !UUID_RE.test(choice.id) || !Number.isInteger(choice.index)))
     || (!message && !path && !choice)) return fail("Enter a message, attach a file, or choose an option.");
-  const { turn } = await runArc({ channel: "web", requestKey: id, message, choice, attachmentName: name,
+
+  let sessionId = validSessionParam(body.sessionId);
+  if (!sessionId) {
+    const created = await createSession("web", message || (name ? `Attached ${name}` : "New chat"));
+    sessionId = created?.id ?? null;
+  }
+  const { turn } = await runArc({
+    channel: "web",
+    requestKey: id,
+    message,
+    sessionId,
+    choice,
+    attachmentName: name,
     file: path ? async () => {
       try { return await downloadArcUpload(path, name); }
       finally { await removeArcUpload(path); }
     } : undefined,
   });
   return ok(turn, { status: turn.reply ? 200 : 202 });
+});
+
+export const DELETE = ownerRoute(async request => {
+  const target = validSessionParam(request.nextUrl.searchParams.get("session"));
+  if (!target) return fail("Select a valid chat to delete.");
+  await deleteSession("web", target);
+  return ok({ deleted: target });
 });
