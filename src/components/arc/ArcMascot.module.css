@@ -1,0 +1,162 @@
+.mascot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: var(--arc-size);
+  height: var(--arc-size);
+  isolation: isolate;
+  container-type: inline-size;
+}
+
+.mascot :is(span, i) { position: absolute; display: block; }
+
+.halo {
+  inset: 5%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, #b69cff36, #a992f516 47%, transparent 70%);
+}
+
+.shadow {
+  left: 17%; right: 15%; bottom: 4%; height: 12%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, #0c071b9c, transparent 72%);
+}
+
+.character { inset: 0; transform-origin: 50% 85%; }
+
+.body {
+  inset: 22% 14% 12%;
+  border-radius: 53% 49% 42% 43% / 64% 60% 38% 36%;
+  background:
+    radial-gradient(ellipse at 32% 15%, #ffebff 3%, #ead9fe 31%, transparent 64%),
+    radial-gradient(ellipse at 79% 60%, #ffcaad 1%, #efb9dc 32%, transparent 58%),
+    linear-gradient(137deg, #9177db 10%, #bd9ce9 56%, #8470bb 91%);
+  box-shadow: inset 0 2.2cqw 3cqw #fff5fb66, inset 2.3cqw -5cqw 7cqw #6a47923d, inset -2cqw -2cqw 5cqw #785a9e4f;
+}
+
+.tuft {
+  top: 8%; left: 45%; width: 33%; height: 38%;
+  transform: rotate(31deg);
+  border-radius: 74% 33% 59% 25%;
+  background: radial-gradient(ellipse at 66% 13%, #ffddbd, #ffc4d7 30%, #d2abfa 64%, #9a78d9);
+  box-shadow: inset 1cqw 2cqw 2cqw #fff5f873;
+}
+
+.leftPaw, .rightPaw, .leftFoot, .rightFoot {
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 57% 22%, #f9dcfa 1%, #c9a5f2 51%, #8871c5 90%);
+  box-shadow: inset 0 1cqw 2cqw #fff4fd5c;
+}
+
+.leftPaw { width: 21%; height: 18%; bottom: 24%; left: 7%; transform: rotate(-32deg); }
+.rightPaw { width: 23%; height: 16%; bottom: 28%; right: 6%; transform: rotate(31deg); transform-origin: 25% 60%; }
+.leftFoot { width: 24%; height: 20%; bottom: 7%; left: 25%; transform: rotate(-16deg); }
+.rightFoot { width: 24%; height: 20%; bottom: 7%; right: 22%; transform: rotate(20deg); }
+
+.face { inset: 22% 14% 12%; z-index: 3; }
+
+.leftEye, .rightEye {
+  top: 39%; width: 14%; height: 24%;
+  border-radius: 52%;
+  background: radial-gradient(ellipse at 60% 82%, #614477 1%, #352240 52%, #291b36 80%);
+  box-shadow: 0 0.6cqw 1cqw #ffedfb75;
+  rotate: -8deg;
+}
+
+.leftEye { left: 29%; }
+.rightEye { right: 24%; top: 37%; rotate: 8deg; }
+
+.leftEye::after, .rightEye::after {
+  content: "";
+  position: absolute;
+  top: 15%; left: 45%; width: 39%; height: 28%;
+  border-radius: 50%;
+  background: #fff9fe;
+  box-shadow: -1.5cqw 2cqw 0 -0.75cqw #f9d9f8aa;
+}
+
+.leftCheek, .rightCheek {
+  top: 60%; width: 23%; height: 15%;
+  border-radius: 50%;
+  background: radial-gradient(ellipse, #ed799b9e 1%, #f49cb665 36%, transparent 71%);
+}
+
+.leftCheek { left: 15%; rotate: -14deg; }
+.rightCheek { right: 12%; rotate: 13deg; }
+
+.mouth {
+  top: 57.5%; left: 46%; width: 14%; height: 11%;
+  border-radius: 31% 30% 59% 61% / 32% 32% 78% 78%;
+  background: #61304c;
+  box-shadow: inset 0 0.6cqw 1cqw #482338;
+  overflow: hidden;
+  transform-origin: 50% 27%;
+}
+
+.mouth i {
+  width: 79%; height: 70%; bottom: -34%; left: 12%;
+  border-radius: 50%;
+  background: linear-gradient(#f69ca7, #dd788f);
+}
+
+.sash {
+  left: 12%; right: 11%; top: 70.5%; height: 16%;
+  z-index: 2;
+  rotate: -10deg;
+  border-radius: 10% 10% 50% 50% / 25% 25% 79% 83%;
+  background: linear-gradient(104deg, #a9d5fd, #aca3fa 35%, #e5bcff 65%, #ffd2e3 93%);
+  box-shadow: inset 0 1.2cqw 2.1cqw #fef6ffcf, inset 0 -1.3cqw 2cqw #8469e29c, 0 1.4cqw 1.8cqw #734d9747;
+}
+
+.charm {
+  left: 60%; top: -13%; width: 25%; aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 22%, #ecbdff, #a784f3 55%, #7756c7 97%);
+  box-shadow: inset 0 0 0 0.65cqw #f7d9ff, 0 0.8cqw 1.6cqw #663e9c69;
+}
+
+.charm::after, .sparkles i {
+  content: "";
+  position: absolute;
+  background: #fff6fe;
+  clip-path: polygon(50% 0, 63% 36%, 100% 50%, 64% 63%, 50% 100%, 36% 63%, 0 50%, 36% 36%);
+}
+
+.charm::after { inset: 22%; }
+.sparkles { inset: 0; }
+.sparkles i:first-child { width: 11%; height: 11%; top: 23%; right: 7%; background: #f3c9ff; }
+.sparkles i:last-child { width: 7%; height: 7%; top: 47%; left: 6%; background: #a3d0ff; }
+
+.mascot[data-animated="true"] .character { animation: float 4.6s ease-in-out infinite; }
+.mascot[data-animated="true"] :is(.leftEye, .rightEye) { animation: blink 5.8s linear infinite; }
+.mascot[data-animated="true"] .sparkles i { animation: glimmer 3.7s ease-in-out infinite alternate; }
+.mascot[data-animated="true"] .sparkles i:last-child { animation-delay: -1.4s; }
+.mascot[data-expression="thinking"] .character { animation: ponder 2.4s ease-in-out infinite; }
+.mascot[data-expression="thinking"] .face { transform: translate(3%, -3%); }
+.mascot[data-expression="thinking"] .mouth { transform: scale(0.65, 0.48); border-radius: 50%; }
+.mascot[data-expression="talking"] .character { animation: speak 1.1s ease-in-out infinite; }
+.mascot[data-expression="talking"] .mouth { animation: syllables 0.72s ease-in-out infinite; }
+.mascot[data-expression="greeting"] .character { animation: greet 0.95s ease-out both; }
+.mascot[data-expression="greeting"] .rightPaw { z-index: 1; animation: wave 0.85s ease-in-out both; }
+
+@keyframes float { 0%, 100% { transform: translateY(0) rotate(-2deg); } 50% { transform: translateY(-4%) rotate(2deg) scale(1.015); } }
+@keyframes blink { 0%, 45%, 49%, 100% { transform: scaleY(1); } 47% { transform: scaleY(.08); } }
+@keyframes glimmer { from { opacity: .45; scale: .75; } to { opacity: 1; scale: 1.1; } }
+@keyframes ponder { 0%, 100% { transform: rotate(-5deg); } 50% { transform: translateY(-2%) rotate(5deg); } }
+@keyframes speak { 0%, 100% { transform: translateY(0) rotate(-1deg); } 45% { transform: translateY(-4%) rotate(1deg); } }
+@keyframes syllables {
+  0%, 24%, 63%, 100% { transform: scale(0.92, .28); }
+  13%, 81% { transform: scale(0.76, 1.46); border-radius: 45%; }
+  43% { transform: scale(1.15, 1.04); }
+}
+@keyframes greet { 0%, 100% { transform: translateY(0); } 31% { transform: translateY(-12%) rotate(7deg) scale(1.03, .97); } 62% { transform: translateY(1%) rotate(-4deg) scale(1.05, .95); } }
+@keyframes wave {
+  0%, 100% { transform: rotate(31deg); }
+  25%, 65% { transform: translateX(23%) rotate(-56deg); }
+  45%, 85% { transform: translateX(15%) rotate(-27deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mascot .character, .mascot :is(.leftEye, .rightEye), .mascot .mouth, .mascot .sparkles i, .mascot .rightPaw { animation: none !important; }
+  .mascot[data-expression="talking"] .mouth { transform: scale(.82, 1.28); }
+}

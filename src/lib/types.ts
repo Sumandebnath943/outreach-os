@@ -154,6 +154,7 @@ export interface TrackingEvent {
 }
 
 export interface DashboardStats {
+  arcEnabled?: boolean;
   quotaBreakdown?: { test: number; outreach: number; bounced: number };
   total: number;
   activeInSequence: number;

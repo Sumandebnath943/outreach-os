@@ -30,9 +30,10 @@ const NAV = [
   { href: "/settings", label: "Settings" },
 ];
 
-export function TopBar() {
+export function TopBar({ arcEnabled = false }: { arcEnabled?: boolean }) {
   const pathname = usePathname();
   const { data: s, reload } = usePoll<DashboardStats>("/api/stats", 15000);
+  const navigation = (s?.arcEnabled ?? arcEnabled) ? [...NAV, { href: "/arc", label: "Arc" }] : NAV;
   const [running, setRunning] = useState(false);
   const [switching, setSwitching] = useState(false);
 
@@ -82,7 +83,7 @@ export function TopBar() {
     <aside className="light-surface fixed inset-y-0 left-0 z-40 hidden w-52 flex-col border-r border-line bg-bg px-3 py-5 lg:flex">
       <Link href="/pipeline" className="mb-8 flex items-center gap-2 px-3 text-sm font-semibold"><BrandLogo /></Link>
       <div className="mb-2 px-3 text-[11px] font-semibold tracking-wider text-dim uppercase">Workspace</div>
-      <nav aria-label="Main navigation" className="space-y-1">{NAV.map(n => <Link key={n.href} href={n.href} aria-current={pathname.startsWith(n.href) ? 'page' : undefined} className={cn('flex items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors', pathname.startsWith(n.href) ? 'bg-card font-medium text-fg shadow-sm ring-1 ring-line' : 'text-muted hover:bg-card hover:text-fg')}>{n.label}{n.href === '/approvals' && !!s?.pendingApprovals && <span className="text-xs tabular">{s.pendingApprovals}</span>}</Link>)}</nav>
+      <nav aria-label="Main navigation" className="space-y-1">{navigation.map(n => <Link key={n.href} href={n.href} aria-current={pathname.startsWith(n.href) ? 'page' : undefined} className={cn('flex items-center justify-between rounded-md px-3 py-2 text-[13px] transition-colors', pathname.startsWith(n.href) ? 'bg-card font-medium text-fg shadow-sm ring-1 ring-line' : 'text-muted hover:bg-card hover:text-fg')}>{n.label}{n.href === '/approvals' && !!s?.pendingApprovals && <span className="text-xs tabular">{s.pendingApprovals}</span>}</Link>)}</nav>
       <div className="mt-auto border-t border-line px-3 pt-4 text-xs text-muted"><div className="mb-1 flex items-center gap-2"><span className={cn('h-1.5 w-1.5 rounded-full', s?.gmailConnected ? 'bg-success' : 'bg-danger')} />{s?.gmailConnected ? 'Gmail connected' : 'Gmail disconnected'}</div>Worker {relTime(s?.lastQueueRunAt)}</div>
     </aside>
     <header className="sticky top-0 z-30 border-b border-line bg-card/95 backdrop-blur lg:ml-52">
@@ -91,7 +92,7 @@ export function TopBar() {
           <BrandLogo />
         </Link>
         <nav aria-label="Mobile navigation" className="lg:hidden flex min-w-0 max-w-full items-center gap-1 overflow-x-auto">
-          {NAV.map((n) => {
+          {navigation.map((n) => {
             const active = pathname.startsWith(n.href);
             return (
               <Link
@@ -110,7 +111,7 @@ export function TopBar() {
             );
           })}
         </nav>
-        <span className="hidden text-sm text-muted lg:block">Workspace <span className="mx-2 text-line-strong">/</span><span className="font-medium text-fg">{NAV.find(n => pathname.startsWith(n.href))?.label || "Lead details"}</span></span>
+        <span className="hidden text-sm text-muted lg:block">Workspace <span className="mx-2 text-line-strong">/</span><span className="font-medium text-fg">{navigation.find(n => pathname.startsWith(n.href))?.label || "Lead details"}</span></span>
         <div className="ml-auto flex w-full flex-wrap items-center justify-between gap-1 sm:w-auto sm:justify-start sm:gap-2">
           <span data-tone={s?.gmailConnected ? "success" : "danger"} className="tone-chip hidden items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] lg:flex" title="Send provider">
             <span className={cn("h-1.5 w-1.5 rounded-full", s?.gmailConnected ? "bg-success" : "bg-danger")} />

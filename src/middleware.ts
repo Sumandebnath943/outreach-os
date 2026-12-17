@@ -18,6 +18,7 @@ const PUBLIC = [
   /^\/api\/auth\/(login|logout)$/,
   /^\/api\/track\//,
   /^\/api\/cron\//,
+  /^\/api\/arc\/telegram$/,
   /^\/privacy-policy\/?$/,
   /^\/terms\/?$/,
 ];
