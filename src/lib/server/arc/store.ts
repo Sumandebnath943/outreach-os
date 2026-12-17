@@ -168,6 +168,31 @@ export async function finishTurn(id: string, reply: ArcReply, pending?: object) 
   return reply;
 }
 
+export async function updatePendingTurn(channel: ArcChannel, id: string, reply: ArcReply, pending: object): Promise<boolean> {
+  const row = must(await db().from("arc_turns")
+    .update({ reply, pending })
+    .eq("channel", channel)
+    .eq("id", id)
+    .is("resolved_at", null)
+    .not("pending", "is", null)
+    .gte("created_at", new Date(Date.now() - PENDING_WINDOW_MS).toISOString())
+    .select("id")
+    .maybeSingle(), "update pending Arc draft") as { id: string } | null;
+  return Boolean(row?.id);
+}
+
+export async function peekTurnRow(channel: ArcChannel, id: string): Promise<{ reply: ArcReply | null; pending: unknown } | null> {
+  const row = must(await db().from("arc_turns")
+    .select("reply,pending")
+    .eq("channel", channel)
+    .eq("id", id)
+    .is("resolved_at", null)
+    .not("pending", "is", null)
+    .gte("created_at", new Date(Date.now() - PENDING_WINDOW_MS).toISOString())
+    .maybeSingle(), "peek Arc turn row") as { reply: ArcReply | null; pending: unknown } | null;
+  return row;
+}
+
 export async function peekTurn(channel: ArcChannel, id: string): Promise<unknown> {
   const row = must(await db().from("arc_turns").select("pending").eq("channel", channel).eq("id", id)
     .is("resolved_at", null).not("pending", "is", null)

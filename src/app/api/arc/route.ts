@@ -2,7 +2,7 @@ import type { NextRequest } from "next/server";
 import { ARC_MESSAGE_LIMIT, type ArcMemoryCategory, type ArcTurn } from "@/lib/arc";
 import { UUID_RE } from "@/lib/utils";
 import { arcConfig } from "@/lib/server/arc/config";
-import { runArc } from "@/lib/server/arc/agent";
+import { editPendingDraft, runArc } from "@/lib/server/arc/agent";
 import { addMemory, deleteMemory, listMemories, VALID_MEMORY_CATEGORIES } from "@/lib/server/arc/brain";
 import { defaultResume, downloadArcUpload, removeArcUpload, saveResume, signedArcUpload } from "@/lib/server/arc/files";
 import { ArcInputError } from "@/lib/server/arc/model";
@@ -99,6 +99,24 @@ export const POST = ownerRoute(async request => {
     if (!UUID_RE.test(body.deleteMemory)) return fail("Select a valid memory to delete.");
     await deleteMemory(body.deleteMemory);
     return ok({ deleted: body.deleteMemory });
+  }
+  if (body.editDraft && typeof body.editDraft === "object") {
+    const { turnId, to, subject, body: draftBody, sendNow, id: reqId, sessionId: reqSession } = body.editDraft;
+    if (typeof turnId !== "string" || !UUID_RE.test(turnId)
+      || typeof to !== "string" || typeof subject !== "string" || typeof draftBody !== "string") {
+      return fail("Provide valid draft fields to save.");
+    }
+    const result = await editPendingDraft({
+      channel: "web",
+      turnId,
+      to,
+      subject,
+      body: draftBody,
+      sendNow: sendNow === true,
+      requestKey: typeof reqId === "string" && UUID_RE.test(reqId) ? reqId : undefined,
+      sessionId: validSessionParam(reqSession),
+    });
+    return ok(result);
   }
   if (body.saveDefaultResume && typeof body.saveDefaultResume === "object") {
     const path = typeof body.saveDefaultResume.path === "string" ? body.saveDefaultResume.path : "";

@@ -1,14 +1,14 @@
 import "server-only";
 import type { ArcChannel, ArcDraft, ArcReply, ArcSendMode, ArcTurn } from "@/lib/arc";
 import { getSettings } from "../db";
-import { addMemory, listMemories } from "./brain";
+import { addMemory, findBannedPhraseViolation, listMemories } from "./brain";
 import { findOosRecipients, isApprovedArcUrl, loadOwnerContext, type OwnerContext } from "./context";
 import { addresses, dispatch, EMAIL } from "./delivery";
 import { renderArcEmail, type ArcUtmContext } from "./email-format";
 import { arcImage, defaultResume, saveResume, type ArcFile, type Resume } from "./files";
 import { arcLookup } from "./lookup";
 import { arcJson, ArcInputError, modelText } from "./model";
-import { clearChannelTurns, finishTurn, getSendMode, history, latestPending, peekTurn, resolveTurn, setSendMode, startTurn, updateTurnMessage } from "./store";
+import { clearChannelTurns, finishTurn, getSendMode, history, latestPending, peekTurn, peekTurnRow, resolveTurn, setSendMode, startTurn, updatePendingTurn, updateTurnMessage } from "./store";
 
 type Action = "send" | "draft" | "inspect";
 type Draft = ArcDraft;
@@ -375,6 +375,8 @@ Return JSON {fit, fitReason, company, recipientName, asksForCtc, subject, body, 
 - If the job description explicitly requires current or expected CTC/salary and it is NOT in ownerRequest or Brain: set asksForCtc=true and leave subject/body empty.
 - ZERO FABRICATION: Never claim industry experience (e.g. hospitality/restaurant footfall), employers, tools, or metrics not in the Brain.
 - NEVER APOLOGIZE OR ADMIT GAPS: Never say "Although I haven't worked in..." or "While I don't have X experience...". Confidently lead with verified transferable strengths from the Brain.
+- CONCISE OOS STYLE: Calm, professional, grounded, and concise (**100–160 words** for applications/outreach, 25–60 words for casual notes). Crisp 2-line opener, 2–3 short concrete bullets, one simple low-friction ask, "Best regards,". No wild claims or hype clichés ("I hope you're well", "proven track record", "dynamic", "passionate").
+- STRICT PHRASING: Say "vendor budgets" (never ₹30–40L / ₹40–60L), "substantial traffic growth" (never 40–50%), "20+ program/project launches" (never 20+ GTM launches), and "early experience with a solo page with 82K+ followers in 2014" (NEVER mention WOLAMBO).
 - NEVER name PIBM in the opening sentence; cite it in body proof only when helpful. Never mention notice period or CTC unless the JD explicitly asks.
 - HYPERLINKED LINKS ONLY: When referencing the portfolio or résumé page in the body, ALWAYS write {{tracked_portfolio_url|my portfolio}} or {{tracked_resume_url|my résumé}} (and {{tracked_linkedin_url|LinkedIn}} if needed) — NEVER paste raw https:// URLs in prose.
 - style is "casual" for brief/informal/test notes or "professional" for applications and outreach. For casual notes, keep it brief and natural without career credentials.
@@ -421,13 +423,27 @@ Return JSON {fit, fitReason, company, recipientName, asksForCtc, subject, body, 
     return askForDetail(id, question, enrichedContext, "detail", [{ label: "Discard", action: "discard" }]);
   }
 
-  const subject = context.subject || modelText(candidate.subject, 170);
-  const rawBody = modelText(candidate.body, 4500);
+  let subject = context.subject || modelText(candidate.subject, 170);
+  let rawBody = modelText(candidate.body, 4500);
   if (!validateDraft(subject, rawBody, to, owner, Boolean(resume))) {
     return finishTurn(id, { text: "The draft didn’t pass Arc’s send checks. Please restate the key details and try again." });
   }
   const style = modelText(candidate.style, 20).toLowerCase();
   const useFullSignature = !casualHint && (style === "professional" || context.application || Boolean(context.source.trim()));
+  // Deterministic check for forbidden phrases/figures before showing or sending any draft.
+  const phraseIssue = findBannedPhraseViolation(`${subject}\n${rawBody}`);
+  if (phraseIssue) {
+    const fixed = await arcJson(`Rewrite this draft strictly following this phrasing rule: ${phraseIssue}
+Keep the email concise (100–160 words), calm, professional, and accurate to the Brain. Keep body links as {{tracked_portfolio_url|my portfolio}} / {{tracked_resume_url|my résumé}}. Leave the signature to the server. Return JSON {subject, body}.`, {
+      brain: owner.brain, previousDraft: { subject, body: rawBody },
+    });
+    const fixedSubject = context.subject || modelText(fixed.subject, 170) || subject;
+    const fixedBody = modelText(fixed.body, 4500);
+    if (fixedBody && validateDraft(fixedSubject, fixedBody, to, owner, Boolean(resume)) && !findBannedPhraseViolation(`${fixedSubject}\n${fixedBody}`)) {
+      subject = fixedSubject;
+      rawBody = fixedBody;
+    }
+  }
   const draft = buildDraftObject(rawBody, subject, to, settings, enrichedContext, resume, useFullSignature, company, recipientName);
   const fitBanner = fit === "transferable" && fitReason ? `Positioned via transferable strengths (${fitReason}).\n\n` : "";
 
@@ -444,14 +460,17 @@ Return JSON {fit, fitReason, company, recipientName, asksForCtc, subject, body, 
 }
 
 async function reviewDraftOnce(context: Context, draft: Draft, owner: OwnerContext): Promise<{ pass: boolean; question: string }> {
+  const banned = findBannedPhraseViolation(`${draft.subject}\n${draft.body}`);
+  if (banned) return { pass: false, question: banned };
   const review = await arcJson(`Review this proposed email against the owner's request, job source and verified Brain.
 Return {pass:boolean, question:string}.
 - pass is true when the email fulfills the owner's request accurately without:
   1. fabricating industry experience, employers, or metrics not in the Brain,
   2. apologizing or admitting lack of experience ("although I don't have..."),
   3. naming PIBM in the opening sentence,
-  4. inventing CTC or mentioning notice period when not asked,
-  5. wrong role/company or broken attachment/link consistency.
+  4. mentioning notice period or CTC when not asked,
+  5. using forbidden phrasing (WOLAMBO, ₹30–40L / ₹40–60L, 40–50%, 20+ GTM launches),
+  6. wrong role/company or broken attachment/link consistency.
 - Simple, casual, or test notes requested by the owner do NOT need a job source, role, or employer—pass them as long as they accurately reflect what the owner asked.
 - Set pass=false ONLY for a genuine material defect and describe the exact defect in one concise sentence in question.`, {
     request: context.request, source: context.source, brain: owner.brain, requiredSubject: context.subject, approvedLinks: owner.approvedLinks,
@@ -890,4 +909,54 @@ export async function runArc(input: ArcInput): Promise<{ turn: ArcTurn; fresh: b
     reply = await finishTurn(id, { text: error instanceof ArcInputError ? error.message : "Arc couldn’t complete this request. Check Arc email history if you requested a send." });
   }
   return { turn: { ...turn, reply }, fresh };
+}
+
+/** Direct manual draft edit from the Web Chat inline editor (with optional immediate send). */
+export async function editPendingDraft(input: {
+  channel: ArcChannel;
+  turnId: string;
+  to: string;
+  subject: string;
+  body: string;
+  sendNow?: boolean;
+  requestKey?: string;
+  sessionId?: string | null;
+}): Promise<{ draft?: Draft; turn?: ArcTurn }> {
+  const to = input.to.trim().toLowerCase();
+  const subject = input.subject.trim().slice(0, 170);
+  const rawBody = input.body.trim().slice(0, 4500);
+  if (!EMAIL.test(to)) throw new ArcInputError("Enter a valid recipient email address.");
+  if (!subject || /[\r\n\x00-\x1f\x7f]/.test(subject)) throw new ArcInputError("Enter a single-line subject.");
+  if (!rawBody) throw new ArcInputError("Email body cannot be empty.");
+
+  const row = await peekTurnRow(input.channel, input.turnId);
+  const pending = row?.pending as Pending | undefined;
+  if (!row?.reply || !pending?.draft) throw new ArcInputError("This draft expired or was already sent.");
+
+  const settings = await getSettings();
+  const owner = await loadOwnerContext(settings);
+  const resume = pending.context.resume;
+  if (!validateDraft(subject, rawBody, to, owner, Boolean(resume))) {
+    throw new ArcInputError("Check that the email has no HTML tags, unapproved links, or unresolved placeholders.");
+  }
+
+  const useFullSignature = Boolean(pending.draft.fullSignature);
+  const nextContext: Context = { ...pending.context, recipients: [to] };
+  const updatedDraft = buildDraftObject(rawBody, subject, to, settings, nextContext, resume, useFullSignature);
+
+  if (input.sendNow) {
+    const resolved = await resolveTurn(input.channel, input.turnId) as Pending | undefined;
+    if (!resolved?.draft) throw new ArcInputError("This draft expired or was already sent.");
+    const reqKey = input.requestKey || crypto.randomUUID();
+    const { turn, fresh } = await startTurn(input.channel, reqKey, "Edited & sent draft", input.sessionId);
+    if (!fresh) return { turn };
+    const reply = await dispatchAndRecord(turn.id, nextContext, updatedDraft, resume, Boolean(resolved.allowRecent));
+    return { turn: { ...turn, reply } };
+  }
+
+  const nextReply: ArcReply = { ...row.reply, draft: updatedDraft };
+  const nextPending: Pending = { ...pending, context: nextContext, draft: updatedDraft };
+  const saved = await updatePendingTurn(input.channel, input.turnId, nextReply, nextPending);
+  if (!saved) throw new ArcInputError("This draft expired or was already sent.");
+  return { draft: updatedDraft };
 }

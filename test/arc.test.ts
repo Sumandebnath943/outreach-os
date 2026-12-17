@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ArcMemoryItem, ArcReply, ArcSendMode, ArcTurn } from "@/lib/arc";
-import { ownerAction, runArc } from "@/lib/server/arc/agent";
+import { editPendingDraft, ownerAction, runArc } from "@/lib/server/arc/agent";
+import { findBannedPhraseViolation } from "@/lib/server/arc/brain";
 import { readArcFile } from "@/lib/server/arc/files";
 import { isArcTelegramOwner, receiveArcTelegram, telegramSecretMatches } from "@/lib/server/arc/telegram";
 
 const fake = vi.hoisted(() => ({
   send: vi.fn(), rpc: vi.fn(), update: vi.fn(), finish: vi.fn(), start: vi.fn(), resolve: vi.fn(),
-  peek: vi.fn(), latestPending: vi.fn(), getSendMode: vi.fn(), setSendMode: vi.fn(), updateTurnMessage: vi.fn(), clearChannelTurns: vi.fn(),
+  peek: vi.fn(), peekRow: vi.fn(), updatePending: vi.fn(), latestPending: vi.fn(), getSendMode: vi.fn(), setSendMode: vi.fn(), updateTurnMessage: vi.fn(), clearChannelTurns: vi.fn(),
   defaultResume: vi.fn(), history: vi.fn(),
   listMemories: vi.fn(), addMemory: vi.fn(),
   settings: {
@@ -50,6 +51,8 @@ vi.mock("@/lib/server/arc/store", () => ({
   finishTurn: fake.finish,
   resolveTurn: fake.resolve,
   peekTurn: fake.peek,
+  peekTurnRow: fake.peekRow,
+  updatePendingTurn: fake.updatePending,
   latestPending: fake.latestPending,
   getSendMode: fake.getSendMode,
   setSendMode: fake.setSendMode,
@@ -174,6 +177,16 @@ beforeEach(() => {
     return reply;
   });
   fake.peek.mockImplementation(async (channel: string, id: string) => (id.startsWith(`${channel}:`) ? pending.get(id) : undefined));
+  fake.peekRow.mockImplementation(async (channel: string, id: string) => {
+    if (!id.startsWith(`${channel}:`) || !pending.has(id)) return null;
+    return { reply: messages.get(id)?.reply ?? null, pending: pending.get(id) };
+  });
+  fake.updatePending.mockImplementation(async (channel: string, id: string, reply: ArcReply, nextPending: object) => {
+    if (!id.startsWith(`${channel}:`) || !pending.has(id)) return false;
+    messages.get(id)!.reply = reply;
+    pending.set(id, nextPending);
+    return true;
+  });
   fake.resolve.mockImplementation(async (channel: string, id: string) => {
     if (!id.startsWith(`${channel}:`)) return;
     const options = pending.get(id);
@@ -343,6 +356,43 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
     expect(fake.addMemory).toHaveBeenCalledOnce();
     const listed = await web("/memory", "mem-list");
     expect(listed.turn.reply?.text).toContain("negotiable to 45 days");
+  });
+
+  it("enforces phrasing guardrails (blocks WOLAMBO, rupee budgets, 40-50%, and 20+ GTM launches)", () => {
+    expect(findBannedPhraseViolation("I founded WOLAMBO in 2014.")).toContain("WOLAMBO");
+    expect(findBannedPhraseViolation("Managed ₹40–60L budgets.")).toContain("vendor budgets");
+    expect(findBannedPhraseViolation("Managed ₹30-40L vendor budget.")).toContain("vendor budgets");
+    expect(findBannedPhraseViolation("Delivered 40–50% traffic growth.")).toContain("substantial traffic growth");
+    expect(findBannedPhraseViolation("Led 20+ GTM launches.")).toContain("program/project launches");
+    expect(findBannedPhraseViolation("Managed vendor budgets, substantial traffic growth, 20+ program/project launches, and early experience with a solo page with 82K+ followers in 2014.")).toBeNull();
+  });
+
+  it("supports direct inline draft editing with Save changes and Save & Send", async () => {
+    const drafted = await web("Draft an email to jobs@example.com about branding.", "inline-1");
+    const edited = await editPendingDraft({
+      channel: "web",
+      turnId: drafted.turn.id,
+      to: "hiring@example.com",
+      subject: "Senior Brand Marketing — Suman Debnath",
+      body: "Hi Team,\n\nSharing my note and {{tracked_portfolio_url|my portfolio}}.\n\nBest regards,",
+      sendNow: false,
+    });
+    expect(edited.draft?.to).toBe("hiring@example.com");
+    expect(edited.draft?.subject).toBe("Senior Brand Marketing — Suman Debnath");
+    expect(edited.draft?.html).toContain("utm_source=outreachos");
+    expect(fake.send).not.toHaveBeenCalled();
+
+    const sent = await editPendingDraft({
+      channel: "web",
+      turnId: drafted.turn.id,
+      to: "hiring@example.com",
+      subject: "Senior Brand Marketing — Suman Debnath",
+      body: "Hi Team,\n\nFinal edited copy with {{tracked_portfolio_url|my portfolio}}.\n\nBest regards,",
+      sendNow: true,
+      requestKey: "inline-send",
+    });
+    expect(sent.turn?.reply?.text).toContain("Gmail accepted");
+    expect(fake.send).toHaveBeenCalledOnce();
   });
 
   it("clears pending draft state and starts a fresh chat on /new", async () => {

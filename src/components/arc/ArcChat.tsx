@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { ArrowUp, Brain, Check, Copy, FileText, Mic, MicOff, MoreHorizontal, PanelLeft, Paperclip, Pencil, Plus, Trash2, X } from "lucide-react";
 import {
   ARC_FILE_LIMIT,
   ARC_IMAGE_TYPES,
@@ -28,6 +29,7 @@ type ChatState = {
   puckVoice: boolean;
 };
 type RequestData = { id: string; message: string; sessionId?: string | null; choice?: { id: string; index: number }; path?: string; name?: string };
+type DraftEditState = { turnId: string; to: string; subject: string; body: string };
 
 const PRIMARY_CHOICE_RE = /^(?:send\b|apply\b|retry\b|switch to\b)/i;
 const MEMORY_CATEGORIES: { value: ArcMemoryCategory; label: string }[] = [
@@ -73,15 +75,28 @@ function renderRichLine(line: string) {
   return nodes;
 }
 
+function splitDraftBodyAndSignature(draft: ArcDraft): { bodyText: string; sigLines: string[] } {
+  const source = (draft.richBody || draft.body).replace(/\r\n/g, "\n").trim();
+  const paragraphs = source.split(/\n{2,}/);
+  if (paragraphs.length > 1) {
+    const last = paragraphs[paragraphs.length - 1];
+    // Full signature is multi-line; short sign-off is 1 line (sender name). Strip for editing so server re-attaches cleanly.
+    const bodyText = paragraphs.slice(0, -1).join("\n\n");
+    const sigLines = draft.fullSignature ? last.split("\n").filter(Boolean) : [];
+    return { bodyText, sigLines };
+  }
+  return { bodyText: source, sigLines: [] };
+}
+
 function DraftBodyPreview({ draft }: { draft: ArcDraft }) {
-  const source = draft.richBody || draft.body;
-  const paragraphs = source.replace(/\r\n/g, "\n").trim().split(/\n{2,}/);
+  const source = (draft.richBody || draft.body).replace(/\r\n/g, "\n").trim();
+  const paragraphs = source.split(/\n{2,}/);
   const sigBlock = draft.fullSignature && paragraphs.length > 1 ? paragraphs.pop()! : null;
   const sigLines = sigBlock ? sigBlock.split("\n").filter(Boolean) : [];
 
   return (
-    <div className="mt-3 border-t border-line pt-3 text-sm leading-relaxed text-fg">
-      <div className="space-y-3">
+    <div className="mt-3 border-t border-line/70 pt-3 text-sm leading-relaxed text-fg">
+      <div className="space-y-2.5">
         {paragraphs.map((para, i) => (
           <p key={i} className="whitespace-pre-wrap [overflow-wrap:anywhere]">
             {para.split("\n").map((line, j) => (
@@ -116,8 +131,11 @@ export function ArcChat() {
   const [modeBusy, setModeBusy] = useState(false);
   const [resumeBusy, setResumeBusy] = useState(false);
   const [memoryBusy, setMemoryBusy] = useState(false);
-  const [showChats, setShowChats] = useState(false);
+  const [editBusy, setEditBusy] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showBrain, setShowBrain] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
+  const [editingDraft, setEditingDraft] = useState<DraftEditState | null>(null);
   const [memCategory, setMemCategory] = useState<ArcMemoryCategory>("note");
   const [memTitle, setMemTitle] = useState("");
   const [memContent, setMemContent] = useState("");
@@ -132,7 +150,7 @@ export function ArcChat() {
   const picker = useRef<HTMLInputElement>(null);
   const resumePicker = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
-  const end = useRef<HTMLDivElement>(null);
+  const scrollArea = useRef<HTMLDivElement>(null);
   const locked = useRef(false);
   const turnCount = state?.turns.length ?? 0;
   const performance = useArcPerformance();
@@ -171,9 +189,19 @@ export function ArcChat() {
   useEffect(() => {
     void load().catch(e => setError(e.message)).finally(() => setLoading(false));
   }, []);
+
   useEffect(() => {
-    if (turnCount || outgoing) end.current?.scrollIntoView({ block: "end" });
+    if (scrollArea.current && (turnCount || outgoing)) {
+      scrollArea.current.scrollTop = scrollArea.current.scrollHeight;
+    }
   }, [turnCount, outgoing]);
+
+  useEffect(() => {
+    const el = composer.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [message]);
 
   function chooseFile(selected?: File) {
     if (!selected) return;
@@ -195,6 +223,7 @@ export function ArcChat() {
     setResumeBusy(true);
     setError("");
     setNotice("");
+    setShowMenu(false);
     try {
       const target = await api<{ path: string; url: string }>({ upload: true, type: selected.type, size: selected.size });
       const upload = new FormData();
@@ -246,6 +275,45 @@ export function ArcChat() {
     }
   }
 
+  function startEditDraft(turnId: string, draft: ArcDraft) {
+    const { bodyText } = splitDraftBodyAndSignature(draft);
+    setEditingDraft({ turnId, to: draft.to, subject: draft.subject, body: bodyText });
+    setError("");
+  }
+
+  async function submitEditedDraft(sendNow: boolean) {
+    if (!editingDraft || editBusy) return;
+    setEditBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await api<{ draft?: ArcDraft; turn?: ArcTurn }>({
+        editDraft: {
+          turnId: editingDraft.turnId,
+          to: editingDraft.to,
+          subject: editingDraft.subject,
+          body: editingDraft.body,
+          sendNow,
+          id: sendNow ? crypto.randomUUID() : undefined,
+          sessionId: activeSessionRef.current,
+        },
+      });
+      if (result.draft) {
+        setState(current => current && ({
+          ...current,
+          turns: current.turns.map(t => t.id === editingDraft.turnId && t.reply ? { ...t, reply: { ...t.reply, draft: result.draft } } : t),
+        }));
+        setNotice("Draft updated.");
+      }
+      setEditingDraft(null);
+      if (sendNow) await load(activeSessionRef.current ?? undefined);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save draft edits.");
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
   function startNewChat() {
     if (busy || voice.active) return;
     performance.stopVoiceReply();
@@ -255,8 +323,9 @@ export function ArcChat() {
     setNotice("");
     setMessage("");
     setFile(null);
+    setEditingDraft(null);
     setConfirmDeleteId(null);
-    setShowChats(false);
+    setShowMenu(false);
     if (picker.current) picker.current.value = "";
     setState(current => current && ({ ...current, activeSessionId: null, turns: [] }));
     composer.current?.focus();
@@ -266,10 +335,11 @@ export function ArcChat() {
     if (busy || voice.active) return;
     setBusy(true);
     setError("");
+    setEditingDraft(null);
     setConfirmDeleteId(null);
     try {
       await load(sessionId);
-      setShowChats(false);
+      setSidebarOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load that chat.");
     } finally {
@@ -281,10 +351,12 @@ export function ArcChat() {
     if (busy || voice.active) return;
     setBusy(true);
     setError("");
+    setEditingDraft(null);
     setConfirmDeleteId(null);
+    setShowMenu(false);
     try {
       await api<{ deleted: string }>({ deleteSession: sessionId });
-      const deletedActive = state?.activeSessionId === sessionId;
+      const deletedActive = state?.activeSessionId === sessionId || sessionId === "legacy";
       await load(deletedActive ? "new" : state?.activeSessionId);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not delete that chat.");
@@ -313,7 +385,9 @@ export function ArcChat() {
     setBusy(true);
     setError("");
     setNotice("");
+    setEditingDraft(null);
     setConfirmDeleteId(null);
+    setShowMenu(false);
     setOutgoing(selected?.label || text || (selectedFile ? `Attached ${selectedFile.name}` : "Selected an option"));
     setResolving(selected?.id ?? null);
     const previous = request.current;
@@ -345,7 +419,7 @@ export function ArcChat() {
         }));
         performance.showReply(turn.id, turn.reply.text);
       } else {
-        setError("This request is already processing. Refresh history to check its result.");
+        setError("This request is already processing. Refresh to check its result.");
       }
       setMessage("");
       setFile(null);
@@ -382,7 +456,7 @@ export function ArcChat() {
     } catch { /* Clipboard unavailable */ }
   }
 
-  const prompts = ["Pipeline snapshot", "Today’s activity", "Which leads replied positively?", "Arc email history", "Tell me a tiny joke"];
+  const prompts = ["Pipeline snapshot", "Today’s activity", "Which leads replied positively?", "Arc email history"];
   const expression: ArcExpression = performance.speaking || performance.reaction?.expression === "talking" ? "talking"
     : busy || voice.phase === "processing" ? "thinking" : performance.reaction?.expression ?? "idle";
   const hasConversation = Boolean(turnCount || outgoing);
@@ -391,278 +465,548 @@ export function ArcChat() {
     processing: "Arc is thinking…", replying: "Arc is replying…",
   }[voice.phase];
   const currentDeletableId = state?.activeSessionId || (turnCount > 0 ? "legacy" : null);
-  const envBadgeTitle = state?.mode === "pilot"
-    ? "Pilot mode: ARC_TEST_RECIPIENT is set in environment variables, so Arc only sends to your test inbox. Remove ARC_TEST_RECIPIENT and set ARC_LIVE_SEND=true in Vercel Production to enable live sending."
-    : state?.mode === "draft"
-      ? "Draft mode: ARC_LIVE_SEND is off in environment variables."
-      : "Live sending is enabled (ARC_LIVE_SEND=true).";
+  const envBadgeLabel = state?.mode === "draft" ? "Draft mode" : state?.mode === "pilot" ? "Test inbox" : "Live";
+  const envBadgeTone = state?.mode === "live" ? "bg-success" : "bg-warning";
 
   return (
-    <section aria-label="Arc chat" className="mx-auto flex min-h-[calc(100dvh-5rem)] w-full max-w-4xl flex-col px-4 py-5 sm:px-7 lg:min-h-[calc(100dvh-3.125rem)]">
-      <header className="flex flex-wrap items-center gap-2 border-b border-line pb-4">
-        <button type="button" aria-label="Wave to Arc" title="Wave to Arc" onClick={performance.greet} className="shrink-0 rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c7a4fa]">
-          <ArcMascot size={58} animated={hasConversation || voice.active} expression={hasConversation || voice.active ? expression : "idle"} />
-        </button>
-        <div className="mr-auto">
-          <h1 className="text-xl font-semibold text-fg">Arc</h1>
-          <p className="text-sm text-muted">{performance.speaking ? "Reading aloud" : busy ? "Thinking…" : "Your OutreachOS assistant"}</p>
-        </div>
-        {state && <button
-          type="button"
-          disabled={busy || voice.active}
-          onClick={startNewChat}
-          className="rounded-md border border-line bg-bg px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-raised disabled:opacity-50"
-        >+ New chat</button>}
-        {state && state.sessions.length > 0 && <button
-          type="button"
-          disabled={busy || voice.active}
-          onClick={() => { setShowChats(open => !open); setShowBrain(false); setConfirmDeleteId(null); }}
-          className={`rounded-md border px-2.5 py-1.5 text-xs transition-colors disabled:opacity-50 ${showChats ? "border-line-strong bg-raised text-fg" : "border-line text-muted hover:bg-raised hover:text-fg"}`}
-        >Chats ({state.sessions.length})</button>}
-        {state && <button
-          type="button"
-          disabled={busy || voice.active}
-          onClick={() => { setShowBrain(open => !open); setShowChats(false); }}
-          className={`rounded-md border px-2.5 py-1.5 text-xs transition-colors disabled:opacity-50 ${showBrain ? "border-line-strong bg-raised text-fg" : "border-line text-muted hover:bg-raised hover:text-fg"}`}
-        >Brain{state.memories.length ? ` (${state.memories.length})` : ""}</button>}
-        {state && currentDeletableId && (confirmDeleteId === currentDeletableId ? (
-          <div className="inline-flex items-center gap-1 rounded-md border border-danger/40 bg-danger/10 px-2 py-1 text-xs">
-            <button type="button" disabled={busy} onClick={() => void deleteChat(currentDeletableId)} className="font-semibold text-danger hover:underline">Confirm delete</button>
-            <span className="text-muted">·</span>
-            <button type="button" disabled={busy} onClick={() => setConfirmDeleteId(null)} className="text-muted hover:text-fg">Cancel</button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            disabled={busy || voice.active}
-            onClick={() => setConfirmDeleteId(currentDeletableId)}
-            className="rounded-md px-2 py-1.5 text-xs text-muted hover:bg-raised hover:text-danger disabled:opacity-50"
-          >Delete chat</button>
-        ))}
-        {state && <div role="group" aria-label="Arc send mode" className="inline-flex items-center rounded-lg border border-line bg-bg p-0.5 text-xs">
-          <button
-            type="button"
-            disabled={modeBusy || busy}
-            title="Direct Send/Apply requests send immediately when clear; Drafts show a 1-click Send button"
-            onClick={() => void toggleSendMode("auto")}
-            className={`rounded-md px-2.5 py-1 transition-colors disabled:opacity-50 ${state.sendMode === "auto" ? "bg-[#e0cdfa] font-semibold text-[#261b38]" : "text-muted hover:text-fg"}`}
-          >Auto send</button>
-          <button
-            type="button"
-            disabled={modeBusy || busy}
-            title="Every email pauses with a preview and a 1-click Send now button before Gmail sends"
-            onClick={() => void toggleSendMode("approval")}
-            className={`rounded-md px-2.5 py-1 transition-colors disabled:opacity-50 ${state.sendMode === "approval" ? "bg-[#e0cdfa] font-semibold text-[#261b38]" : "text-muted hover:text-fg"}`}
-          >Approval gate</button>
-        </div>}
-        {state && <span title={envBadgeTitle} className="rounded-full border border-line px-3 py-1 text-xs text-muted">{state.mode === "draft" ? "Draft mode" : state.mode === "pilot" ? "Test inbox only" : "Sending enabled"}</span>}
-        {state?.puckVoice && <button type="button" className="rounded-md border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised disabled:opacity-50" disabled={busy}
-          onClick={() => { if (voice.active) voice.stop(); else void voice.start(); }}>{voice.active ? "Back to text" : "Start voice chat"}</button>}
-        <button type="button" className="rounded-md px-2 py-1 text-xs text-muted hover:bg-raised hover:text-fg" disabled={busy || voice.active} onClick={() => void load(state?.activeSessionId ?? "new").then(() => setError("")).catch(e => setError(e.message))}>Refresh</button>
-      </header>
+    <section aria-label="Arc chat" className="relative flex h-[calc(100dvh-5.6rem)] w-full overflow-hidden bg-bg lg:h-[calc(100dvh-3.05rem)]">
+      <input ref={picker} type="file" accept="image/png,image/jpeg,application/pdf" hidden onChange={event => chooseFile(event.target.files?.[0])} />
+      <input ref={resumePicker} type="file" accept="application/pdf" hidden onChange={event => void uploadDefaultResume(event.target.files?.[0])} />
 
-      {showChats && state && <div className="mt-3 rounded-2xl border border-line bg-card p-3">
-        <div className="mb-2 flex items-center justify-between text-xs text-muted">
-          <span>Recent chats (deleting a chat keeps your Arc email history intact)</span>
-          <button type="button" onClick={() => setShowChats(false)} className="hover:text-fg">Close</button>
-        </div>
-        <div className="flex max-h-56 flex-col gap-1 overflow-y-auto">
-          {state.sessions.map(session => {
-            const active = state.activeSessionId === session.id;
-            return (
-              <div key={session.id} className={`flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs ${active ? "bg-raised text-fg" : "text-muted hover:bg-raised/60 hover:text-fg"}`}>
-                <button type="button" disabled={busy} onClick={() => void selectChat(session.id)} className="min-w-0 flex-1 truncate text-left font-medium">
-                  {session.title}
-                </button>
-                <span className="shrink-0 text-[11px] text-muted">{new Date(session.updatedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</span>
-                {confirmDeleteId === session.id ? (
-                  <span className="inline-flex shrink-0 items-center gap-1">
-                    <button type="button" disabled={busy} onClick={() => void deleteChat(session.id)} className="font-semibold text-danger hover:underline">Delete</button>
-                    <button type="button" disabled={busy} onClick={() => setConfirmDeleteId(null)} className="text-muted hover:text-fg">Cancel</button>
-                  </span>
-                ) : (
-                  <button type="button" disabled={busy} onClick={() => setConfirmDeleteId(session.id)} className="shrink-0 rounded px-1.5 py-0.5 text-muted hover:text-danger">Delete</button>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>}
-
-      {showBrain && state && <div className="mt-3 space-y-3 rounded-2xl border border-line bg-card p-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h2 className="text-sm font-semibold text-fg">Arc’s Brain &amp; Memory</h2>
-            <p className="text-xs text-muted">Loaded with your verified Nov 2026 résumé + full portfolio (9+ yrs marketing, 28+ AI products, zero-fabrication &amp; transferable positioning rules). Add custom notes here or say “Remember that…” in Telegram/Web chat.</p>
-          </div>
-          <button type="button" onClick={() => setShowBrain(false)} className="text-xs text-muted hover:text-fg">Close</button>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-bg px-3 py-2 text-xs">
-          <span className="text-muted">
-            Default résumé PDF: <strong className="text-fg">{state.resume || "Not uploaded yet"}</strong>
-          </span>
-          <button
-            type="button"
-            disabled={resumeBusy}
-            onClick={() => resumePicker.current?.click()}
-            className="rounded-md border border-line bg-raised px-2.5 py-1 text-xs text-fg hover:border-line-strong disabled:opacity-50"
-          >{resumeBusy ? "Uploading…" : state.resume ? "Replace PDF" : "Upload PDF"}</button>
-        </div>
-        <form onSubmit={saveNewMemory} className="space-y-2">
-          <div className="flex flex-wrap gap-2">
-            <select
-              aria-label="Memory category"
-              value={memCategory}
-              onChange={e => setMemCategory(e.target.value as ArcMemoryCategory)}
-              className="rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-fg outline-none"
-            >
-              {MEMORY_CATEGORIES.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
-            </select>
-            <input
-              type="text"
-              placeholder="Short title (optional)"
-              maxLength={120}
-              value={memTitle}
-              onChange={e => setMemTitle(e.target.value)}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-fg outline-none placeholder:text-muted"
-            />
-          </div>
-          <div className="flex gap-2">
-            <input
-              type="text"
-              placeholder="Add a rule, preference, or fact for Arc to remember (e.g., notice period negotiable to 45 days)…"
-              maxLength={2000}
-              value={memContent}
-              onChange={e => setMemContent(e.target.value)}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-fg outline-none placeholder:text-muted"
-            />
+      {/* Collapsible ChatGPT/Claude-style Chat History Sidebar */}
+      {sidebarOpen && state && (
+        <aside className="absolute inset-y-0 left-0 z-20 flex w-64 flex-col border-r border-line bg-card shadow-xl md:static md:shadow-none">
+          <div className="flex items-center justify-between gap-2 border-b border-line/70 px-3 py-2.5">
             <button
-              type="submit"
-              disabled={memoryBusy || !memContent.trim()}
-              className="rounded-lg bg-[#e0cdfa] px-3 py-1.5 text-xs font-semibold text-[#261b38] hover:bg-[#eadcff] disabled:opacity-50"
-            >{memoryBusy ? "Saving…" : "Save"}</button>
+              type="button"
+              disabled={busy || voice.active}
+              onClick={startNewChat}
+              className="flex flex-1 items-center gap-1.5 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs font-medium text-fg hover:bg-raised disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" /> New chat
+            </button>
+            <button type="button" aria-label="Close sidebar" onClick={() => setSidebarOpen(false)} className="rounded-md p-1.5 text-muted hover:bg-raised hover:text-fg">
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
-        </form>
-        {state.memories.length > 0 && (
-          <div className="max-h-48 space-y-1.5 overflow-y-auto pt-1">
-            {state.memories.map(item => (
-              <div key={item.id} className="flex items-start justify-between gap-2 rounded-lg border border-line bg-bg px-3 py-2 text-xs">
-                <div className="min-w-0">
-                  <span className="mr-1.5 rounded bg-raised px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted">{item.category}</span>
-                  <span className="font-medium text-fg">{item.title}</span>
-                  <p className="mt-0.5 text-muted">{item.content}</p>
+          <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
+            {state.sessions.length === 0 ? (
+              <p className="px-2 py-4 text-xs text-muted">No saved chats yet.</p>
+            ) : state.sessions.map(session => {
+              const active = state.activeSessionId === session.id;
+              return (
+                <div key={session.id} className={`group flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-xs ${active ? "bg-raised text-fg" : "text-muted hover:bg-raised/60 hover:text-fg"}`}>
+                  <button type="button" disabled={busy} onClick={() => void selectChat(session.id)} className="min-w-0 flex-1 truncate text-left font-medium">
+                    {session.title}
+                  </button>
+                  {confirmDeleteId === session.id ? (
+                    <span className="inline-flex shrink-0 items-center gap-1">
+                      <button type="button" disabled={busy} onClick={() => void deleteChat(session.id)} className="font-semibold text-danger hover:underline">Delete</button>
+                      <button type="button" disabled={busy} onClick={() => setConfirmDeleteId(null)} className="text-muted hover:text-fg">No</button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      aria-label="Delete chat"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteId(session.id)}
+                      className="shrink-0 rounded p-1 text-muted opacity-70 hover:text-danger group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
-                <button type="button" disabled={memoryBusy} onClick={() => void removeMemory(item.id)} className="shrink-0 text-muted hover:text-danger">Remove</button>
+              );
+            })}
+          </div>
+          <div className="border-t border-line/70 p-3 text-xs">
+            <div className="flex items-center gap-1.5 text-muted">
+              <FileText className="h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 truncate">{state.resume || "No default résumé"}</span>
+            </div>
+            <button
+              type="button"
+              disabled={resumeBusy}
+              onClick={() => resumePicker.current?.click()}
+              className="mt-1.5 text-[11px] text-[#c7a4fa] hover:underline disabled:opacity-50"
+            >
+              {resumeBusy ? "Uploading…" : state.resume ? "Replace résumé PDF" : "Upload default résumé PDF"}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Main Spacious Chat Column */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Ultra-slim single-row header — mascot ONLY appears here during active conversation (never twice!) */}
+        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line/60 px-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              aria-label="Toggle chats"
+              title={`Chats (${state?.sessions.length ?? 0})`}
+              onClick={() => setSidebarOpen(open => !open)}
+              className={`rounded-md p-1.5 text-muted hover:bg-raised hover:text-fg ${sidebarOpen ? "bg-raised text-fg" : ""}`}
+            >
+              <PanelLeft className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              disabled={busy || voice.active}
+              onClick={startNewChat}
+              title="New chat"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted hover:bg-raised hover:text-fg disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">New</span>
+            </button>
+            {(hasConversation || voice.active) && (
+              <button
+                type="button"
+                aria-label="Wave to Arc"
+                title="Wave to Arc"
+                onClick={performance.greet}
+                className="shrink-0 rounded-full focus-visible:outline-2 focus-visible:outline-[#c7a4fa]"
+              >
+                <ArcMascot size={28} animated expression={expression} />
+              </button>
+            )}
+            <span className="truncate text-sm font-semibold text-fg">Arc</span>
+            {state && (
+              <span className="hidden items-center gap-1.5 rounded-full border border-line/80 px-2 py-0.5 text-[11px] text-muted sm:inline-flex" title={state.mode === "live" ? "Live sending enabled" : "Check Vercel env vars"}>
+                <span className={`h-1.5 w-1.5 rounded-full ${envBadgeTone}`} />
+                {envBadgeLabel}
+              </span>
+            )}
+            {(busy || performance.speaking) && (
+              <span className="hidden text-xs text-muted md:inline">{performance.speaking ? "Speaking…" : "Thinking…"}</span>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {state && (
+              <div role="group" aria-label="Arc send mode" className="inline-flex items-center rounded-md border border-line bg-card p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={modeBusy || busy}
+                  title="Auto send: direct Send/Apply sends immediately; Drafts show 1-click Send"
+                  onClick={() => void toggleSendMode("auto")}
+                  className={`rounded px-2 py-0.5 transition-colors disabled:opacity-50 ${state.sendMode === "auto" ? "bg-[#e0cdfa] font-semibold text-[#261b38]" : "text-muted hover:text-fg"}`}
+                >Auto</button>
+                <button
+                  type="button"
+                  disabled={modeBusy || busy}
+                  title="Approval gate: every email previews first with a 1-click Send now button"
+                  onClick={() => void toggleSendMode("approval")}
+                  className={`rounded px-2 py-0.5 transition-colors disabled:opacity-50 ${state.sendMode === "approval" ? "bg-[#e0cdfa] font-semibold text-[#261b38]" : "text-muted hover:text-fg"}`}
+                >Gate</button>
               </div>
-            ))}
+            )}
+            {state && (
+              <button
+                type="button"
+                disabled={busy || voice.active}
+                onClick={() => { setShowBrain(open => !open); setShowMenu(false); }}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors disabled:opacity-50 ${showBrain ? "bg-raised text-fg" : "text-muted hover:bg-raised hover:text-fg"}`}
+              >
+                <Brain className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Brain</span>
+              </button>
+            )}
+            {state?.puckVoice && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { if (voice.active) voice.stop(); else void voice.start(); }}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors disabled:opacity-50 ${voice.active ? "bg-[#e0cdfa] font-semibold text-[#261b38]" : "text-muted hover:bg-raised hover:text-fg"}`}
+              >
+                {voice.active ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                <span className="hidden sm:inline">{voice.active ? "Stop voice" : "Voice"}</span>
+              </button>
+            )}
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="More options"
+                onClick={() => { setShowMenu(open => !open); setConfirmDeleteId(null); }}
+                className="rounded-md p-1.5 text-muted hover:bg-raised hover:text-fg"
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+              {showMenu && state && (
+                <div className="absolute right-0 top-9 z-30 w-56 rounded-xl border border-line bg-card p-1.5 text-xs shadow-xl">
+                  <button
+                    type="button"
+                    disabled={resumeBusy}
+                    onClick={() => resumePicker.current?.click()}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-raised"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-muted" />
+                    <span className="truncate">{state.resume ? "Replace résumé PDF" : "Upload default résumé"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || voice.active}
+                    onClick={() => { setShowMenu(false); void load(state.activeSessionId ?? "new").then(() => setError("")).catch(e => setError(e.message)); }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-fg hover:bg-raised"
+                  >
+                    Refresh conversation
+                  </button>
+                  {currentDeletableId && (
+                    confirmDeleteId === currentDeletableId ? (
+                      <div className="mt-1 flex items-center justify-between rounded-lg bg-danger/10 px-2.5 py-2">
+                        <button type="button" disabled={busy} onClick={() => void deleteChat(currentDeletableId)} className="font-semibold text-danger hover:underline">Confirm delete</button>
+                        <button type="button" onClick={() => setConfirmDeleteId(null)} className="text-muted hover:text-fg">Cancel</button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy || voice.active}
+                        onClick={() => setConfirmDeleteId(currentDeletableId)}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-danger hover:bg-danger/10"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Delete current chat
+                      </button>
+                    )
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        {/* Collapsible Brain & Memory Drawer */}
+        {showBrain && state && (
+          <div className="shrink-0 border-b border-line bg-card/90 px-4 py-3">
+            <div className="mx-auto max-w-3xl space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-xs font-semibold text-fg">Arc’s Brain &amp; Memory</h2>
+                  <p className="text-[11px] text-muted">Loaded with your verified Nov 2026 résumé + portfolio + phrasing &amp; honesty rules. Add notes here or say “Remember that…” in chat.</p>
+                </div>
+                <button type="button" onClick={() => setShowBrain(false)} className="rounded p-1 text-muted hover:text-fg"><X className="h-3.5 w-3.5" /></button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg px-3 py-1.5 text-xs">
+                <span className="text-muted">Default résumé: <strong className="font-medium text-fg">{state.resume || "None uploaded"}</strong></span>
+                <button type="button" disabled={resumeBusy} onClick={() => resumePicker.current?.click()} className="text-[#c7a4fa] hover:underline disabled:opacity-50">
+                  {resumeBusy ? "Uploading…" : state.resume ? "Replace PDF" : "Upload PDF"}
+                </button>
+              </div>
+              <form onSubmit={saveNewMemory} className="flex flex-wrap gap-2">
+                <select
+                  aria-label="Memory category"
+                  value={memCategory}
+                  onChange={e => setMemCategory(e.target.value as ArcMemoryCategory)}
+                  className="rounded-lg border border-line bg-bg px-2 py-1.5 text-xs text-fg outline-none"
+                >
+                  {MEMORY_CATEGORIES.map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Add a rule, preference, or fact for Arc to remember…"
+                  maxLength={2000}
+                  value={memContent}
+                  onChange={e => setMemContent(e.target.value)}
+                  className="min-w-[200px] flex-1 rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-fg outline-none placeholder:text-muted"
+                />
+                <button type="submit" disabled={memoryBusy || !memContent.trim()} className="rounded-lg bg-[#e0cdfa] px-3 py-1.5 text-xs font-semibold text-[#261b38] hover:bg-[#eadcff] disabled:opacity-50">
+                  {memoryBusy ? "Saving…" : "Save"}
+                </button>
+              </form>
+              {state.memories.length > 0 && (
+                <div className="max-h-36 space-y-1 overflow-y-auto">
+                  {state.memories.map(item => (
+                    <div key={item.id} className="flex items-center justify-between gap-2 rounded-lg border border-line/70 bg-bg px-2.5 py-1.5 text-xs">
+                      <div className="min-w-0 truncate">
+                        <span className="mr-1.5 rounded bg-raised px-1.5 py-0.5 text-[10px] uppercase text-muted">{item.category}</span>
+                        <span className="text-fg">{item.content}</span>
+                      </div>
+                      <button type="button" disabled={memoryBusy} onClick={() => void removeMemory(item.id)} className="shrink-0 text-muted hover:text-danger">Remove</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
-      </div>}
 
-      <div className="flex flex-1 flex-col gap-5 py-3" aria-live="polite">
-        {loading && <p className="text-sm text-muted">Loading conversation…</p>}
-        {state && !hasConversation && !loading && !voice.active && <div className="my-auto flex flex-col items-center rounded-3xl border border-line bg-card px-4 py-4 text-center sm:px-5">
-          <button type="button" aria-label="Say hi to Arc" title="Say hi to Arc" onClick={performance.greet} className="rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c7a4fa]">
-            <ArcMascot size="clamp(96px, 16dvh, 148px)" animated expression={expression} />
-          </button>
-          <h2 className="mt-1 text-2xl font-semibold text-fg">Hey, I’m Arc.</h2>
-          <p className="mt-2 max-w-xl text-sm text-muted">Want to check your outreach, tackle a hiring post, or think something through together?</p>
-          <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-            {prompts.map(prompt => <button key={prompt} type="button" disabled={busy} onClick={() => void submit(prompt, undefined, null)} className="rounded-xl border border-line bg-bg px-2.5 py-2 text-sm text-fg hover:border-line-strong hover:bg-raised">{prompt}</button>)}
-          </div>
-        </div>}
-        {state?.turns.map(turn => {
-          const reply = turn.reply;
-          const puck = Boolean(state.puckVoice && reply?.conversation && !reply.draft && reply.text.length <= ARC_PUCK_TEXT_LIMIT);
-          const playback = performance.voiceState?.id === turn.id ? performance.voiceState.phase : null;
-          const voiceLabel = playback === "ready" ? "Play audio" : playback === "loading" ? "Cancel audio"
-            : playback === "speaking" ? "Stop reading" : puck ? "Read aloud with Puck" : "Read aloud";
-          return (
-            <div key={turn.id} className="space-y-3">
-              <p className="ml-auto w-fit max-w-[88%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl bg-raised px-4 py-3 text-sm text-fg">{turn.message}</p>
-              <div className="flex items-start gap-2.5">
-                <ArcMascot size={38} expression={performance.speaking === turn.id || performance.reaction?.id === turn.id ? "talking" : "idle"} />
-                <div className="min-w-0 max-w-[88%] rounded-2xl border border-line bg-card px-4 py-3 text-sm text-fg">
-                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{reply?.text || "This request is processing. Refresh history to check its result."}</p>
-                  {reply?.draft && <div className="mt-3 rounded-lg border border-line bg-bg p-3.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="text-xs text-muted">To {reply.draft.to}</div>
-                        <div className="mt-0.5 font-medium text-fg">{reply.draft.subject}</div>
-                        {reply.draft.attachment && <div className="mt-0.5 text-xs text-muted">Attachment · {reply.draft.attachment}</div>}
-                      </div>
-                      <button type="button" onClick={() => void copyDraft(turn.id, reply.draft!)} className="shrink-0 rounded-md border border-line px-2 py-1 text-xs text-muted hover:bg-raised hover:text-fg">
-                        {copiedId === turn.id ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                    <DraftBodyPreview draft={reply.draft} />
-                  </div>}
-                  <div className="flex flex-wrap gap-x-3 gap-y-1">
-                    {reply?.links?.map(link => <a key={link.href} href={link.href} className="mt-2 text-xs text-fg underline underline-offset-4">{link.label}</a>)}
-                    {reply && (puck || performance.speechAvailable) && <button type="button" disabled={voice.active && !playback} className="mt-2 text-xs text-muted hover:text-fg disabled:opacity-40" onClick={() => {
-                      const text = reply.draft ? `${reply.text}. Subject: ${reply.draft.subject}. ${reply.draft.body}` : reply.text;
-                      performance.speak(turn.id, text, puck, reply.voiceMood === "calm" || !reply.conversation);
-                    }}>{voiceLabel}</button>}
-                  </div>
-                  {reply?.choices && <div className="mt-3 flex flex-wrap gap-2">
-                    {reply.choices.map((choice, index) => {
-                      const primary = PRIMARY_CHOICE_RE.test(choice);
-                      return (
-                        <button
-                          key={index}
-                          type="button"
-                          disabled={busy || voice.active}
-                          onClick={() => void submit("", { id: turn.id, index, label: choice }, null)}
-                          className={primary
-                            ? "rounded-lg bg-[#e0cdfa] px-3.5 py-1.5 text-xs font-semibold text-[#261b38] hover:bg-[#eadcff] disabled:opacity-60"
-                            : "rounded-lg border border-line bg-raised px-3 py-1.5 text-xs text-fg hover:border-line-strong disabled:opacity-60"}
-                        >
-                          {resolving === turn.id ? "Working…" : choice}
-                        </button>
-                      );
-                    })}
-                  </div>}
+        {/* Spacious ChatGPT/Claude-style Scrollable Message Area */}
+        <div ref={scrollArea} className="flex-1 overflow-y-auto px-4 py-6" aria-live="polite">
+          <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-6">
+            {loading && <p className="my-auto text-center text-sm text-muted">Loading conversation…</p>}
+
+            {/* Welcome screen — the ONLY Arc mascot on screen */}
+            {state && !hasConversation && !loading && !voice.active && (
+              <div className="my-auto flex flex-col items-center px-2 py-6 text-center">
+                <button type="button" aria-label="Say hi to Arc" title="Say hi to Arc" onClick={performance.greet} className="rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c7a4fa]">
+                  <ArcMascot size={104} animated expression={expression} />
+                </button>
+                <h1 className="mt-3 text-2xl font-semibold tracking-tight text-fg">Hey, I’m Arc.</h1>
+                <p className="mt-1.5 max-w-md text-sm text-muted">Check your pipeline, drop a job post to apply honestly, or talk something through.</p>
+                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                  {prompts.map(prompt => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void submit(prompt, undefined, null)}
+                      className="rounded-full border border-line bg-card px-3.5 py-1.5 text-xs text-fg transition-colors hover:border-line-strong hover:bg-raised"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
                 </div>
               </div>
-            </div>
-          );
-        })}
-        {outgoing && <div className="space-y-3"><p className="ml-auto w-fit max-w-[88%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl bg-raised px-4 py-3 text-sm text-fg">{outgoing}</p><div className="flex items-center gap-2"><ArcMascot size={38} expression="thinking" /><p className="text-sm text-muted" role="status">Arc is thinking…</p></div></div>}
-        {hasConversation && <div ref={end} className="scroll-mb-52" />}
-      </div>
-      <form onSubmit={send} className={`shrink-0 space-y-2 bg-bg pb-3 pt-2${hasConversation || voice.active ? " sticky bottom-0" : ""}`}>
-        {error && <p role="alert" className="text-sm text-danger">{error}</p>}
-        {notice && <p role="status" className="text-xs text-fg">{notice}</p>}
-        {voice.error && <p role="status" className="text-sm text-danger">{voice.error}</p>}
-        {performance.speechStatus && <p role="status" className="text-sm text-muted">{performance.speechStatus}</p>}
-        {voice.active ? <div className="space-y-1.5 rounded-2xl border border-line bg-card px-4 py-3">
-          <p role="status" className="text-sm font-medium text-fg">{voiceStatus}</p>
-          <p className="text-xs text-muted">Gemini transcribes each clip after you pause. Arc listens again after replying. Switch to text to approve any email.</p>
-        </div> : <div className="rounded-2xl border border-line bg-card p-3 focus-within:border-line-strong">
-          {file && <div className="mb-2 flex items-center gap-2 text-xs text-muted"><span className="min-w-0 truncate">{file.name}</span><button type="button" disabled={busy} className="underline" onClick={() => { setFile(null); request.current = null; if (picker.current) picker.current.value = ""; }}>Remove</button></div>}
-          <textarea ref={composer} aria-label="Message Arc" rows={3} maxLength={ARC_MESSAGE_LIMIT} disabled={busy || !state} value={message} placeholder="Message Arc… (Enter to send, Shift+Enter for a new line)"
-            onChange={event => { setMessage(event.target.value); request.current = null; }}
-            onKeyDown={handleKeyDown}
-            onPaste={event => { const image = Array.from(event.clipboardData.files).find(item => ARC_IMAGE_TYPES.includes(item.type)); if (image) { event.preventDefault(); chooseFile(image); } }}
-            className="block w-full resize-y bg-transparent px-1 py-1 text-sm text-fg outline-none placeholder:text-muted" />
-          <div className="mt-2 flex flex-wrap items-center gap-2">
-            <input ref={picker} type="file" accept="image/png,image/jpeg,application/pdf" hidden onChange={event => chooseFile(event.target.files?.[0])} />
-            <input ref={resumePicker} type="file" accept="application/pdf" hidden onChange={event => void uploadDefaultResume(event.target.files?.[0])} />
-            <button type="button" disabled={busy || !state} className="rounded-md px-2 py-1.5 text-xs text-muted hover:bg-raised hover:text-fg" onClick={() => picker.current?.click()}>Attach file</button>
-            {file?.type === "application/pdf" && <button type="button" disabled={busy} onClick={() => void submit("Save default résumé")} className="rounded-md px-2 py-1.5 text-xs text-muted hover:bg-raised hover:text-fg">Save as default résumé</button>}
-            <button type="submit" disabled={busy || !state || (!message.trim() && !file)} className="ml-auto rounded-xl bg-[#e0cdfa] px-4 py-2 text-sm font-semibold text-[#261b38] hover:bg-[#eadcff] disabled:opacity-50">{busy ? "Working…" : "Send message"}</button>
+            )}
+
+            {/* Conversation turns — clean borderless editorial prose for Arc replies, no duplicate mascot */}
+            {state?.turns.map(turn => {
+              const reply = turn.reply;
+              const puck = Boolean(state.puckVoice && reply?.conversation && !reply.draft && reply.text.length <= ARC_PUCK_TEXT_LIMIT);
+              const playback = performance.voiceState?.id === turn.id ? performance.voiceState.phase : null;
+              const voiceLabel = playback === "ready" ? "Play audio" : playback === "loading" ? "Cancel audio"
+                : playback === "speaking" ? "Stop reading" : puck ? "Read aloud with Puck" : "Read aloud";
+              const isEditing = editingDraft?.turnId === turn.id;
+              const canEditDraft = Boolean(reply?.draft && reply.choices?.length);
+
+              return (
+                <div key={turn.id} className="space-y-4">
+                  {/* User message pill */}
+                  <div className="flex justify-end">
+                    <p className="max-w-[80%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl bg-raised px-4 py-2.5 text-sm leading-relaxed text-fg">
+                      {turn.message}
+                    </p>
+                  </div>
+
+                  {/* Arc reply — clean full-width Claude/ChatGPT typography */}
+                  <div className="min-w-0 space-y-2.5 text-[15px] leading-relaxed text-fg">
+                    <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      {reply?.text || "This request is processing. Refresh to check its result."}
+                    </p>
+
+                    {reply?.draft && (
+                      <div className="rounded-xl border border-line bg-card p-4">
+                        {isEditing && editingDraft ? (
+                          <div className="space-y-3 text-sm">
+                            <div className="grid gap-2 sm:grid-cols-2">
+                              <label className="block">
+                                <span className="text-[11px] font-medium text-muted">To</span>
+                                <input
+                                  type="email"
+                                  value={editingDraft.to}
+                                  onChange={e => setEditingDraft({ ...editingDraft, to: e.target.value })}
+                                  className="mt-1 w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong"
+                                />
+                              </label>
+                              <label className="block">
+                                <span className="text-[11px] font-medium text-muted">Subject</span>
+                                <input
+                                  type="text"
+                                  value={editingDraft.subject}
+                                  onChange={e => setEditingDraft({ ...editingDraft, subject: e.target.value })}
+                                  className="mt-1 w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-xs text-fg outline-none focus:border-line-strong"
+                                />
+                              </label>
+                            </div>
+                            <label className="block">
+                              <span className="text-[11px] font-medium text-muted">Body (links stay clickable; your editorial signature is added automatically)</span>
+                              <textarea
+                                rows={8}
+                                value={editingDraft.body}
+                                onChange={e => setEditingDraft({ ...editingDraft, body: e.target.value })}
+                                className="mt-1 w-full resize-y rounded-lg border border-line bg-bg p-2.5 text-sm leading-relaxed text-fg outline-none focus:border-line-strong"
+                              />
+                            </label>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={editBusy}
+                                onClick={() => void submitEditedDraft(true)}
+                                className="rounded-lg bg-[#e0cdfa] px-3.5 py-1.5 text-xs font-semibold text-[#261b38] hover:bg-[#eadcff] disabled:opacity-50"
+                              >{editBusy ? "Sending…" : "Save & Send"}</button>
+                              <button
+                                type="button"
+                                disabled={editBusy}
+                                onClick={() => void submitEditedDraft(false)}
+                                className="rounded-lg border border-line bg-raised px-3 py-1.5 text-xs text-fg hover:border-line-strong disabled:opacity-50"
+                              >{editBusy ? "Saving…" : "Save changes"}</button>
+                              <button
+                                type="button"
+                                disabled={editBusy}
+                                onClick={() => setEditingDraft(null)}
+                                className="rounded-lg px-2.5 py-1.5 text-xs text-muted hover:text-fg"
+                              >Cancel</button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-xs text-muted">To {reply.draft.to}</div>
+                                <div className="mt-0.5 text-sm font-semibold text-fg">{reply.draft.subject}</div>
+                                {reply.draft.attachment && (
+                                  <div className="mt-0.5 text-xs text-muted">Attachment · {reply.draft.attachment}</div>
+                                )}
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {canEditDraft && (
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => startEditDraft(turn.id, reply.draft!)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-xs text-muted hover:bg-raised hover:text-fg"
+                                  >
+                                    <Pencil className="h-3 w-3" /> Edit
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => void copyDraft(turn.id, reply.draft!)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-1 text-xs text-muted hover:bg-raised hover:text-fg"
+                                >
+                                  {copiedId === turn.id ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                                  {copiedId === turn.id ? "Copied" : "Copy"}
+                                </button>
+                              </div>
+                            </div>
+                            <DraftBodyPreview draft={reply.draft} />
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {!isEditing && reply?.choices && (
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        {reply.choices.map((choice, index) => {
+                          const primary = PRIMARY_CHOICE_RE.test(choice);
+                          return (
+                            <button
+                              key={index}
+                              type="button"
+                              disabled={busy || voice.active}
+                              onClick={() => void submit("", { id: turn.id, index, label: choice }, null)}
+                              className={primary
+                                ? "rounded-lg bg-[#e0cdfa] px-3.5 py-1.5 text-xs font-semibold text-[#261b38] hover:bg-[#eadcff] disabled:opacity-60"
+                                : "rounded-lg border border-line bg-card px-3 py-1.5 text-xs text-fg hover:border-line-strong hover:bg-raised disabled:opacity-60"}
+                            >
+                              {resolving === turn.id ? "Working…" : choice}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      {reply?.links?.map(link => (
+                        <a key={link.href} href={link.href} target={link.href.startsWith("http") ? "_blank" : undefined} rel="noreferrer" className="text-xs text-muted underline underline-offset-4 hover:text-fg">
+                          {link.label}
+                        </a>
+                      ))}
+                      {reply && (puck || performance.speechAvailable) && (
+                        <button
+                          type="button"
+                          disabled={voice.active && !playback}
+                          className="text-xs text-muted hover:text-fg disabled:opacity-40"
+                          onClick={() => {
+                            const text = reply.draft ? `${reply.text}. Subject: ${reply.draft.subject}. ${reply.draft.body}` : reply.text;
+                            performance.speak(turn.id, text, puck, reply.voiceMood === "calm" || !reply.conversation);
+                          }}
+                        >
+                          {voiceLabel}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+
+            {outgoing && (
+              <div className="space-y-4">
+                <div className="flex justify-end">
+                  <p className="max-w-[80%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-2xl bg-raised px-4 py-2.5 text-sm leading-relaxed text-fg">{outgoing}</p>
+                </div>
+                <p className="text-sm text-muted" role="status">Arc is thinking…</p>
+              </div>
+            )}
           </div>
-        </div>}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-2 text-xs text-muted">
-          <span>Default résumé · <strong className="font-medium text-fg">{state?.resume || "None saved"}</strong></span>
-          <button
-            type="button"
-            disabled={resumeBusy || busy || !state}
-            onClick={() => resumePicker.current?.click()}
-            className="underline underline-offset-2 hover:text-fg disabled:opacity-50"
-          >{resumeBusy ? "Uploading…" : state?.resume ? "Replace résumé PDF" : "Upload default résumé PDF"}</button>
         </div>
-      </form>
+
+        {/* Slim ChatGPT/Claude-style Bottom Composer */}
+        <form onSubmit={send} className="shrink-0 px-4 pb-3 pt-1">
+          <div className="mx-auto w-full max-w-3xl space-y-1.5">
+            {error && <p role="alert" className="px-1 text-xs text-danger">{error}</p>}
+            {notice && <p role="status" className="px-1 text-xs text-fg">{notice}</p>}
+            {voice.error && <p role="status" className="px-1 text-xs text-danger">{voice.error}</p>}
+            {performance.speechStatus && <p role="status" className="px-1 text-xs text-muted">{performance.speechStatus}</p>}
+
+            {voice.active ? (
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-line bg-card px-4 py-2.5">
+                <div>
+                  <p role="status" className="text-sm font-medium text-fg">{voiceStatus}</p>
+                  <p className="text-xs text-muted">Speak naturally — switch back to text to approve any email.</p>
+                </div>
+                <button type="button" onClick={() => voice.stop()} className="rounded-lg border border-line px-3 py-1.5 text-xs text-fg hover:bg-raised">
+                  Back to text
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-line bg-card px-2.5 py-2 shadow-sm focus-within:border-line-strong">
+                {file && (
+                  <div className="mb-1.5 flex items-center gap-2 px-1 text-xs text-muted">
+                    <span className="min-w-0 truncate font-medium text-fg">{file.name}</span>
+                    {file.type === "application/pdf" && (
+                      <button type="button" disabled={busy} onClick={() => void submit("Save default résumé")} className="text-[#c7a4fa] hover:underline">
+                        Save as default résumé
+                      </button>
+                    )}
+                    <button type="button" disabled={busy} className="ml-auto hover:text-fg" onClick={() => { setFile(null); request.current = null; if (picker.current) picker.current.value = ""; }}>
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+                <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    aria-label="Attach file"
+                    title="Attach screenshot or PDF"
+                    disabled={busy || !state}
+                    onClick={() => picker.current?.click()}
+                    className="mb-0.5 shrink-0 rounded-lg p-1.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-40"
+                  >
+                    <Paperclip className="h-4 w-4" />
+                  </button>
+                  <textarea
+                    ref={composer}
+                    aria-label="Message Arc"
+                    rows={1}
+                    maxLength={ARC_MESSAGE_LIMIT}
+                    disabled={busy || !state}
+                    value={message}
+                    placeholder="Message Arc…"
+                    onChange={event => { setMessage(event.target.value); request.current = null; }}
+                    onKeyDown={handleKeyDown}
+                    onPaste={event => {
+                      const image = Array.from(event.clipboardData.files).find(item => ARC_IMAGE_TYPES.includes(item.type));
+                      if (image) { event.preventDefault(); chooseFile(image); }
+                    }}
+                    className="max-h-40 min-h-[28px] flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-fg outline-none placeholder:text-muted"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Send message"
+                    disabled={busy || !state || (!message.trim() && !file)}
+                    className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#e0cdfa] text-[#261b38] transition-colors hover:bg-[#eadcff] disabled:opacity-35"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </form>
+      </div>
     </section>
   );
 }

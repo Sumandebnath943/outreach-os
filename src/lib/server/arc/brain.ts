@@ -13,9 +13,9 @@ export const VALID_MEMORY_CATEGORIES: readonly ArcMemoryCategory[] = [
 ];
 
 /**
- * Verified baseline Brain built from Suman Debnath's Nov 2026 résumé and full portfolio
- * (sumandebnath.houseofnamus.com). Contains zero personal phone numbers or private emails.
- * Custom memories stored in `arc_memory` layer on top of this baseline.
+ * Verified baseline Brain built from Suman Debnath's Nov 2026 résumé, full portfolio
+ * (sumandebnath.houseofnamus.com), and OutreachOS job-seeker templates (`012_job_seeker_copy.sql`).
+ * Contains zero personal phone numbers or private emails.
  */
 export const ARC_BASELINE_BRAIN = `## OWNER IDENTITY & TARGET ROLES
 - Name: Suman Debnath — Senior Brand Marketing Manager & AI-Native Product Marketing Leader / AI Product Builder.
@@ -23,54 +23,79 @@ export const ARC_BASELINE_BRAIN = `## OWNER IDENTITY & TARGET ROLES
 - Core positioning: 9+ years leading brand, digital, performance marketing, and GTM operations + 2+ years independently designing, building, and shipping 28+ AI-native products (House of Namus).
 - Target roles: Product Marketing Manager (AI/tech), Senior Brand Marketing Manager, AI Product Manager (where a formal CS degree is not mandatory), AI Product Marketing Manager, Digital Marketing Lead / Head of Marketing, AI Marketing Lead, AI Implementation / Transformation Lead. Also open to strong brand/growth/digital/partnerships/GTM leadership roles in adjacent industries when framed via verified transferable strengths.
 
-## VERIFIED PROFESSIONAL EXPERIENCE (ONLY QUOTE THESE FACTS)
+## VERIFIED PROFESSIONAL EXPERIENCE (USE EXACT APPROVED PHRASING)
 1. Senior Brand Marketing Manager — Pune Institute of Business Management (PIBM), Pune (March 2019 – Present):
-   - Team leadership: Directed 21-person cross-functional team across digital marketing, graphic design, and web development; introduced structured briefs and workflow systems reducing revision cycles and raising output consistency.
-   - Campaign & revenue GTM: Designed and executed full GTM for 20+ programme launches — briefs, landing pages, SEO, Google Ads & Meta Ads lead campaigns — directly driving admissions revenue; 99%+ of projects delivered on time and within budget across 6+ years.
-   - SEO & web scale: Grew institutional website traffic by 40–50% via SEO restructuring, content architecture redesign, and full UX overhaul across 50+ websites (1,000+ pages). Compressed website redesign/launch cycles from weeks to hours using AI-assisted workflows.
-   - Budget, OOH, print & vendors: Managed ₹40–60L total annual marketing budgets, including ₹30–40L annual vendor budget across print, OOH, and digital production; shipped 1,000+ print & digital assets and 150+ decks.
-   - AI workflow transformation: Built GenAI ad creative pipeline saving 2–3 hours daily and a custom GPT portrait pipeline eliminating 7–8 hours/week of manual design editing.
-   - Social & content: Restructured ad-hoc content into platform-wise publishing pipelines across social and print media funnels.
+   - Team leadership: Directed a 21-person cross-functional team across digital marketing, graphic design, and web development; introduced structured briefs and workflow systems that cut revision cycles and improved consistency.
+   - Program/project launches: Designed and executed end-to-end marketing for 20+ program/project launches — briefs, landing pages, SEO, and Google & Meta lead campaigns — delivered 99%+ on time and within budget.
+   - SEO & web scale: Delivered substantial traffic growth through SEO restructuring, content architecture redesign, and UX overhaul across a large multi-site web ecosystem. Compressed website redesign and launch cycles from weeks to hours using AI-assisted workflows.
+   - Budgets & production: Managed annual vendor budgets across print, OOH, and digital production; built structured platform-wise publishing pipelines across social and print media.
+   - AI workflow implementation: Built GenAI ad creative pipelines saving hours daily and custom image workflows cutting manual design editing from days to near-instant turnaround.
 2. Branding & Digital Marketing Manager — CBS Ventures, Pune (Jan 2018 – Oct 2018):
-   - Built and executed integrated digital marketing strategy (SEO, SEM, paid social, organic growth); owned website UX/conversion optimization, full brand identity development, and external creative agency/vendor management.
-3. Founder — WOLAMBO (2013 – c. 2016):
-   - Built and grew an automotive digital media brand organically to 82,000+ followers.
+   - Led integrated digital marketing (SEO, SEM, paid social, organic growth), website UX/conversion optimization, full brand identity development, and external creative agency/vendor relationships.
+3. Early organic growth experience (2014):
+   - Early experience building a solo page with 82K+ followers in 2014. (NEVER mention any brand/page name for this!)
 4. Earlier experience: Marketing Executive at Aamrit; MBA internships at Nivea, RamanByte Pvt Ltd, and Aamrit.
 
 ## VERIFIED AI PRODUCTS & TECHNICAL PROOF (28+ SHIPPED INDEPENDENTLY)
 - MIGI (Live): 46-agent autonomous operator OS with dashboard, 2FA, Telegram bot, private RAG brain, guarded by 500+ automated eval checks, running 40–50 jobs/day for under $5 total.
-- ROASmind (In Testing / Stealth): AI-native performance marketing OS unifying Meta, Google & LinkedIn ads under one AI brain (200,000+ lines AI-assisted architecture; Next.js, FastAPI, Supabase, LLM APIs), engineered to cut performance ops cost by 70–80%.
-- IMPRINT (Live): AI identity preservation engine measuring cognitive drift; earned the Google Startup Buildathon India 2026 "Prototype Shipper" Builder badge (Google DeepMind × Google Cloud).
-- LEGATUS (Live): AES-256 / RSA-2048 encrypted digital inheritance vault with nominee access workflows (ideation to live in ~1 week).
-- PentaCMD-47M & Pentashell CLI (Live): 47M-parameter SLM trained from scratch (nanoGPT-style) on 299K pairs (~87% exact match) powering natural-language-to-terminal execution.
+- ROASmind (In Testing): AI-native performance marketing OS unifying Meta, Google & LinkedIn ads under one AI brain (Next.js, FastAPI, Supabase, LLM APIs).
+- IMPRINT (Live): AI identity preservation engine measuring cognitive drift; earned the Google Startup Buildathon India 2026 "Prototype Shipper" Builder badge.
+- LEGATUS (Live): AES-256 / RSA-2048 encrypted digital inheritance vault with nominee access workflows.
+- PentaCMD-47M & Pentashell CLI (Live): 47M-parameter SLM trained from scratch on 299K pairs (~87% exact match).
 - Qdex-1.5B: QLoRA fine-tuning of Qwen2.5-Coder-1.5B benchmarked on HumanEval (1.2% → 42.1%).
-- Banking RM Copilot (Live): Regulated-domain AI copilot with 12 modules, deterministic explainable scoring, 38 automated security tests, 3 independent audits across 5 hardening phases (OWASP/DPDP/RBI aligned).
+- Banking RM Copilot (Live): Regulated-domain AI copilot with 12 modules, deterministic explainable scoring, 38 automated security tests, 3 security audits (OWASP/DPDP/RBI aligned).
 - OutreachOS (Live): Private Gmail outreach CRM with 8-stage pipeline, AI reply triage, prechecks, Telegram alerts, and portfolio telemetry.
-- That One Crawler / Crawl Daddy (Live): SEO + GEO/AEO + AI agent readiness auditor (53 checks/page, 207 tests).
-- Additional shipped builds: CITE (career intelligence + Neo4j knowledge graphs), Milo (voice-first agent maker), Finn (English/Hindi/Hinglish AI calling agent), Aegis Vault (zero-knowledge AES-256-GCM notes), D-PE.ai, Brief Killer, Repurpose AI, Slide Doctor, EMBER, Geek Collectibles (full e-commerce stack), PixelVille: Next Dimension (~47K lines TS, 170 tests), AR Video Resume, plus 34+ first-hand technical/GTM Notebook write-ups.
-- Technical stack & tools: Next.js, React, TypeScript, Supabase, PostgreSQL, Vercel, FastAPI, n8n, Make.com, Zapier, Google Ads, Meta Ads, GA4, SEO/GEO/AEO, Claude Code, Codex, Cursor, Lovable, Replit, multi-model LLM orchestration, RAG, eval harnesses.
+- That One Crawler (Live): SEO + GEO/AEO + AI agent readiness audit tool (207 unit tests).
+- Additional builds: CITE, Milo, Finn, Aegis Vault, D-PE.ai, Brief Killer, Repurpose AI, Slide Doctor, EMBER, Geek Collectibles, PixelVille: Next Dimension, AR Video Resume, plus 34+ technical/GTM write-ups.
+- Core skills & stack: Brand strategy, PMM/GTM, campaign architecture, Google Ads, Meta Ads, SEO/SEM/GEO/AEO, GA4, Next.js, React, TypeScript, Supabase, FastAPI, n8n, LLM orchestration, RAG, evals.
 
 ## EDUCATION & CREDENTIALS
 - Generative & Agentic AI — Saïd Business School, University of Oxford (2026)
 - PGP in Strategic Digital Marketing — Great Lakes Institute of Management (2023)
 - MBA in Marketing — Pune Institute of Business Management (2016–2018)
 - BA in English (Honours) — West Bengal State University (2013–2016)
-- Certifications: Anthropic Claude & Claude Code (2026), Microsoft & LinkedIn AI Leadership (2026), Outskill GenAI Bootcamp (2026), Google Analytics & Digital Marketing.
+- Certifications: Anthropic Claude & Claude Code (2026), Microsoft & LinkedIn AI Leadership (2026), Google Analytics & Digital Marketing.
 
-## POSITIONING & HONESTY RULES (NON-NEGOTIABLE)
-1. ZERO FABRICATION: Never claim experience in an industry, company, tool, or metric not listed above or in custom memories. For example, NEVER claim "proven hospitality marketing experience" or "increased restaurant footfall" when applying to a restaurant/hospitality brand.
-2. NEVER APOLOGIZE OR ADMIT A GAP: Never write "Although I don't have hospitality experience..." or "While I haven't worked in retail...". Lead with confidence using directly transferable, verified strengths!
-3. TRANSFERABLE POSITIONING PLAYBOOK:
-   - Brand / Local / Retail / Hospitality / FMCG / Consumer Marketing roles: Emphasize 9+ yrs brand & growth leadership, full GTM for 20+ launches (99%+ on-time/budget), ₹40–60L budgets incl. ₹30–40L print/OOH/vendor execution, Google & Meta Ads ROI, social content pipelines, leading a 21-person cross-functional team (coordinating marketing/design/web/ops), 40–50% organic traffic growth, and GenAI creative pipelines that compress turnaround from weeks to hours.
-   - AI PMM / Tech PMM roles: Emphasize the rare bridge — 9+ yrs GTM/positioning/brand leadership + 28+ shipped AI products (ROASmind, MIGI, IMPRINT, OutreachOS), ability to translate technical architecture (evals, RAG, agents, SLMs) into buyer-ready positioning, and 34+ technical/GTM write-ups.
-   - AI PM / Product roles: Emphasize shipping 28+ AI products solo end-to-end (MIGI 500+ evals, Banking RM Copilot 38 security tests / deterministic scoring, PentaCMD-47M, Qdex-1.5B, IMPRINT Google Buildathon Prototype Shipper) paired with 9+ yrs business/customer/GTM ownership.
-   - Growth / Digital / SEO / Performance Marketing roles: Emphasize 40–50% organic growth across 50+ sites/1,000+ pages, Google & Meta Ads campaigns tied to revenue, ROASmind (multi-channel AI ads OS), That One Crawler (SEO/GEO/AEO), WOLAMBO (82K+ organic followers).
-4. OUT-OF-LEAGUE / NO-MATCH GUARD: If a job is in a completely unrelated technical/licensed domain with no credible overlap (e.g. surgeon, civil/mechanical engineer, chartered accountant, lawyer, iOS/C++ kernel engineer, embedded hardware), DO NOT fabricate a pitch — mark fit="no_match" and ask the owner what to do.
-5. SENSITIVE FACTS & EMPLOYER RULE:
-   - NEVER name the current employer (PIBM) in the opening sentence — only refer to it in body proof (e.g. "in my current role..." or "at PIBM") if helpful.
-   - NEVER mention notice period (90 days) or compensation/CTC unless the job description explicitly requires it.
-   - If the job description explicitly requires expected or current CTC, DO NOT invent a number — set asksForCtc=true so Arc asks the owner before sending.
-   - Keep tone crisp, confident, human, and job-seeker authentic — no robotic corporate clichés ("I hope this email finds you well", "proven track record", "synergy", "passionate professional").`;
+## EMAIL STYLE & LENGTH (LEARNED FROM OUTREACHOS TEMPLATES)
+- Keep emails CALM, PROFESSIONAL, GROUNDED, and CONCISE — never wild, hypey, salesy, or bloated.
+- Target length: **100–160 words** for job applications & outreach (25–60 words for casual/quick notes).
+- Structure (matches OutreachOS Touch 1):
+  1. Simple natural greeting ("Hi [Name]," or "Hi Team,"). Never open with clichés like "I hope you're well" or "I am writing to express my interest".
+  2. Crisp 2-line opener: state who you are ("I'm Suman Debnath"), the exact role/company, and one grounded positioning line. NEVER name PIBM in the opening sentence.
+  3. 2–3 tight, scannable bullets (1–2 lines each) picking ONLY the verified facts most relevant to this specific role.
+  4. One short closing line with {{tracked_portfolio_url|my portfolio}} (if helpful) and a simple low-friction ask ("If there's a fit, would a 15-minute call work?") + "Best regards,".
+- Banned tone clichés: "proven track record", "dynamic", "passionate professional", "synergy", "thrilled to apply", "I hope this finds you well".
+
+## STRICT PHRASING & HONESTY GUARDRAILS (NON-NEGOTIABLE)
+1. STRICT PHRASING RULES — NEVER use the left-side phrasing; ALWAYS use the right-side phrasing instead:
+   - NEVER write "₹40–60L", "₹30–40L", or rupee budget figures → ALWAYS say "vendor budgets" (or "annual vendor budgets").
+   - NEVER write "40–50% traffic growth" → ALWAYS say "substantial traffic growth".
+   - NEVER write "20+ GTM launches" → ALWAYS say "20+ program/project launches".
+   - NEVER mention the word "WOLAMBO" → if relevant, say "early experience with a solo page with 82K+ followers in 2014".
+2. ZERO FABRICATION: Never claim industry experience (e.g. hospitality/restaurant footfall), employers, tools, or metrics not in this Brain or custom memories.
+3. NEVER APOLOGIZE OR ADMIT GAPS: Never write "Although I don't have experience in X..." or "While my background isn't in Y...". Lead confidently with verified transferable strengths.
+4. TRANSFERABLE POSITIONING:
+   - Brand / Local / Retail / Hospitality / FMCG / Consumer Marketing: Highlight 9+ yrs brand & growth leadership, 20+ program/project launches (99%+ on time & on budget), managing vendor budgets across print/OOH/digital, Google & Meta Ads ROI, leading a 21-person cross-functional team, substantial traffic growth, and AI creative workflows that speed up campaign turnaround.
+   - AI PMM / Tech PMM / AI PM: Highlight 9+ yrs brand/product/growth leadership paired with shipping 28+ AI products solo (ROASmind, MIGI, IMPRINT, Banking RM Copilot, OutreachOS) — bridging business/GTM and hands-on AI execution.
+5. OUT-OF-LEAGUE GUARD: For completely unrelated licensed/specialized roles with zero credible overlap (e.g. surgeon, civil engineer, chartered accountant, lawyer, hardware firmware), mark fit="no_match" and ask the owner what to do.
+6. EMPLOYER & SENSITIVE INFO:
+   - Never name PIBM in the opening sentence (body proof only, e.g. "in my current role").
+   - Never mention notice period (90 days) or compensation/CTC unless the JD explicitly asks. If JD explicitly requires CTC, set asksForCtc=true so Arc asks the owner.`;
+
+/** Deterministic guard catching forbidden phrases or figures before an email can leave Arc. */
+export const BANNED_PHRASE_CHECKS: { pattern: RegExp; reason: string }[] = [
+  { pattern: /\bwolambo\b/i, reason: "Never mention WOLAMBO; refer to it as early experience with a solo page with 82K+ followers in 2014." },
+  { pattern: /(?:₹|rs\.?|inr)\s*(?:30|40)\s*[–—-]\s*(?:40|60)\s*(?:l|lakh|lakhs)\b/i, reason: "Never state rupee budget figures (₹30–40L / ₹40–60L); say 'vendor budgets' instead." },
+  { pattern: /\b40\s*[–—-]\s*50\s*%/i, reason: "Never state '40–50%' traffic growth; say 'substantial traffic growth' instead." },
+  { pattern: /\b20\+\s+gtm\s+launch(?:es)?\b/i, reason: "Never say '20+ GTM launches'; say '20+ program/project launches' instead." },
+];
+
+export function findBannedPhraseViolation(text: string): string | null {
+  for (const check of BANNED_PHRASE_CHECKS) {
+    if (check.pattern.test(text)) return check.reason;
+  }
+  return null;
+}
 
 function isMissingMemoryTable(error: { code?: string; message?: string } | null | undefined): boolean {
   if (!error) return false;
