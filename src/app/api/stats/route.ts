@@ -1,5 +1,6 @@
 import { countSentSince, db, getSettings } from "@/lib/server/db";
 import { env } from "@/lib/server/env";
+import { arcConfig } from "@/lib/server/arc/config";
 import { isGmailConfigured } from "@/lib/server/gmail";
 import { ok, route } from "@/lib/server/http";
 import { effectiveDailyLimit, SENDABLE_STAGES } from "@/lib/funnel";
@@ -42,6 +43,7 @@ export const GET = route(async () => {
     exact(db().from("email_logs").select("id", { count: "exact", head: true }).eq("status", "BOUNCED").gte("sent_at", since)),
   ]);
   const stats: DashboardStats = {
+    arcEnabled: arcConfig.enabled(),
     quotaBreakdown: { test: testSends, outreach: sentToday - testSends, bounced },
     total: stageCounts.reduce((a, b) => a + b, 0),
     activeInSequence: active,

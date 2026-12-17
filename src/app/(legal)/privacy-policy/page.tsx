@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { LEGAL_CONTACT, LEGAL_UPDATED } from "@/lib/legal";
+import { LEGAL_CONTACT } from "@/lib/legal";
 
 export const metadata: Metadata = {
   title: "Privacy Policy · OutreachOS",
@@ -11,7 +11,7 @@ export default function PrivacyPolicyPage() {
   return (
     <>
       <h1 className="text-2xl font-semibold tracking-tight text-fg">Privacy Policy</h1>
-      <p className="text-xs text-dim">Last updated: {LEGAL_UPDATED}</p>
+      <p className="text-xs text-dim">Last updated: 17 December 2026</p>
 
       <p>
         OutreachOS is a private, self-hosted tool operated by Suman Debnath (&ldquo;I&rdquo;, &ldquo;me&rdquo;) to manage my own job-search
@@ -24,11 +24,12 @@ export default function PrivacyPolicyPage() {
       <ul>
         <li>
           <strong>Send email</strong> (<code>gmail.send</code>): to send my outreach emails, and their follow-ups in the same thread,
-          from my account.
+          from my account, including one-off messages I request through Arc.
         </li>
         <li>
           <strong>Read email</strong> (<code>gmail.readonly</code>): to check whether a recipient replied to, or an email bounced from,
-          an outreach thread, so that automated follow-ups stop immediately.
+          an outreach thread, so that automated follow-ups stop immediately. Arc also checks Sent and its own threads to verify
+          message status.
         </li>
       </ul>
       <p>
@@ -82,6 +83,13 @@ export default function PrivacyPolicyPage() {
         Data is stored in a private Supabase (PostgreSQL) database and processed by the application hosted on Vercel. Email is sent
         through Gmail, or optionally Resend; reply text may be analysed by Groq; alerts are delivered to me through Telegram. These
         providers process data on my behalf under their own terms. Access to the dashboard is password-protected.
+      </p>
+      <p>
+        <strong>Arc.</strong> Arc keeps my chat history and drafts in the private database and stores uploaded résumé PDFs in private
+        file storage. Groq processes my requests, recent casual chat context and source material I supply for generation. When I use
+        voice chat or request Puck playback, Google Gemini processes the microphone clips or selected conversational reply. Arc keeps
+        the transcript in chat and does not store the microphone recording. If I use Arc in Telegram, the bot relays messages and
+        attachments from my private chat. Gmail-derived status shown in Arc is assembled directly from OutreachOS and Gmail records.
       </p>
 
       <h2>4. Retention</h2>
