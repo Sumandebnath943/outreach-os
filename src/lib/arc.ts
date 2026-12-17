@@ -22,6 +22,15 @@ export type ArcDraft = {
   richBody?: string;
   /** Whether the full executive editorial signature is attached. */
   fullSignature?: boolean;
+  /** Optional funnel tracking metadata for professional / application sends. */
+  leadId?: string;
+  company?: string;
+  recipientName?: string;
+  roleTitle?: string;
+  /** Same-thread reply headers for Arc follow-ups. */
+  threadId?: string | null;
+  inReplyTo?: string | null;
+  references?: string | null;
   attachment?: string;
 };
 export type ArcReply = {

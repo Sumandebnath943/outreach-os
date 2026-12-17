@@ -10,6 +10,7 @@ const fake = vi.hoisted(() => ({
   peek: vi.fn(), peekRow: vi.fn(), updatePending: vi.fn(), latestPending: vi.fn(), getSendMode: vi.fn(), setSendMode: vi.fn(), updateTurnMessage: vi.fn(), clearChannelTurns: vi.fn(),
   defaultResume: vi.fn(), history: vi.fn(),
   listMemories: vi.fn(), addMemory: vi.fn(),
+  recordArcSendInFunnel: vi.fn(), resolveArcLeadTarget: vi.fn(), loadArcFollowUpLead: vi.fn(),
   settings: {
     sender_name: "Sample Owner",
     sender_email: "owner@example.com",
@@ -65,6 +66,12 @@ vi.mock("@/lib/server/arc/brain", async importActual => ({
   listMemories: fake.listMemories,
   addMemory: fake.addMemory,
 }));
+vi.mock("@/lib/server/arc/funnel", async importActual => ({
+  ...(await importActual<typeof import("@/lib/server/arc/funnel")>()),
+  recordArcSendInFunnel: fake.recordArcSendInFunnel,
+  resolveArcLeadTarget: fake.resolveArcLeadTarget,
+  loadArcFollowUpLead: fake.loadArcFollowUpLead,
+}));
 vi.mock("@/lib/server/arc/files", async importActual => ({
   ...(await importActual<typeof import("@/lib/server/arc/files")>()),
   defaultResume: fake.defaultResume,
@@ -113,6 +120,29 @@ beforeEach(() => {
   fake.defaultResume.mockResolvedValue(resume);
   fake.history.mockResolvedValue([]);
   fake.listMemories.mockImplementation(async () => savedMemories);
+  fake.resolveArcLeadTarget.mockResolvedValue({ leadId: "11111111-1111-4111-8111-111111111111", existingArcLead: null, blockedByCampaign: false });
+  fake.recordArcSendInFunnel.mockImplementation(async ({ draft }: { draft: { fullSignature?: boolean; threadId?: string | null } }) =>
+    (draft.fullSignature || draft.threadId ? "11111111-1111-4111-8111-111111111111" : null));
+  fake.loadArcFollowUpLead.mockResolvedValue({
+    lead: {
+      id: "11111111-1111-4111-8111-111111111111",
+      first_name: "Priya",
+      last_name: null,
+      email: "priya@example.com",
+      company_name: "Example Studio",
+      target_role_opening: "Brand Lead",
+      current_touch: 1,
+      portfolio_visit_count: 2,
+      click_count: 1,
+      open_count: 2,
+      gmail_thread_id: "thread-orig-1",
+      last_message_id_header: "<arc.orig@example.com>",
+      references_header: "<arc.orig@example.com>",
+      original_subject: "Brand Lead application",
+    },
+    previousSubject: "Brand Lead application",
+    previousBodyText: "Original application to Example Studio.",
+  });
   fake.addMemory.mockImplementation(async (input: { category?: ArcMemoryItem["category"]; title: string; content: string }) => {
     const item: ArcMemoryItem = {
       id: `mem-${savedMemories.length + 1}`,
@@ -211,6 +241,7 @@ beforeEach(() => {
       : task.startsWith("Independently transcribe") ? visionTwo
       : task.startsWith("Review this proposed") ? (riskReviewQueue.length ? riskReviewQueue.shift()! : riskReview)
       : task.startsWith("Rewrite this draft") ? rewriteResponse
+      : task.startsWith("Write a short, calm, professional same-thread follow-up") ? { body: "Hi Priya,\n\nFollowing up briefly on my note regarding the Brand Lead role at Example Studio. Happy to jump on a quick 15-minute call if helpful.\n\nBest regards," }
       : task.startsWith("Write this") ? draftResponse
       : task.startsWith("Revise this") ? reviseResponse
       : task.startsWith("The owner has an active email draft") ? followUpResponse
@@ -312,7 +343,11 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
     expect(raw).toContain("multipart/alternative");
     expect(decodedHtml).toContain("border-left:3px solid #334155");
     expect(decodedHtml).toContain("28+ AI products shipped solo");
+    expect(decodedHtml).toContain("oid=11111111-1111-4111-8111-111111111111");
     expect(decodedHtml).toContain("ref=example-studio.priya.arc-apply");
+    expect(result.turn.reply?.links).toEqual(expect.arrayContaining([
+      expect.objectContaining({ label: "Open in Pipeline", href: "/leads/11111111-1111-4111-8111-111111111111" }),
+    ]));
     expect(decodedHtml).toContain("utm_source=outreachos");
     expect(decodedHtml).toContain("utm_campaign=example-studio");
     expect(decodedHtml).toContain("utm_term=priya");
@@ -393,6 +428,27 @@ describe("Arc one-off email flow with mocked Groq, storage and Gmail", () => {
     });
     expect(sent.turn?.reply?.text).toContain("Gmail accepted");
     expect(fake.send).toHaveBeenCalledOnce();
+  });
+
+  it("drafts and sends a tailored same-thread Arc follow-up from a pipeline nudge", async () => {
+    const nudgeId = "telegram:nudge-turn";
+    pending.set(nudgeId, {
+      kind: "choices",
+      context: { action: "draft", request: "", source: "", recipients: ["priya@example.com"], application: true, resume: null, requiresResume: false, subject: "" },
+      choices: [{ label: "Draft follow-up", action: "arc_followup", leadId: "11111111-1111-4111-8111-111111111111" }, { label: "Skip", action: "discard" }],
+    });
+    const drafted = await runArc({ channel: "telegram", requestKey: "nudge-click", message: "", choice: { id: nudgeId, index: 0 } });
+    expect(drafted.turn.reply?.draft?.subject).toBe("Re: Brand Lead application");
+    expect(drafted.turn.reply?.draft?.threadId).toBe("thread-orig-1");
+    expect(drafted.turn.reply?.choices).toEqual(["Send now", "Discard"]);
+
+    const sent = await runArc({ channel: "telegram", requestKey: "nudge-send", message: "", choice: { id: drafted.turn.id, index: 0 } });
+    expect(sent.turn.reply?.text).toContain("Gmail accepted");
+    expect(fake.send).toHaveBeenCalledOnce();
+    expect(fake.send.mock.calls[0][0].requestBody.threadId).toBe("thread-orig-1");
+    const { raw } = decodeMimeParts(fake.send.mock.calls[0][0].requestBody.raw);
+    expect(raw).toContain("In-Reply-To: <arc.orig@example.com>");
+    expect(raw).toContain("References: <arc.orig@example.com>");
   });
 
   it("clears pending draft state and starts a fresh chat on /new", async () => {

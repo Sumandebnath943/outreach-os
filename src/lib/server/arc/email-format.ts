@@ -1,8 +1,9 @@
 import "server-only";
-import { utmSlug } from "@/lib/render";
+import { LEAD_ID_PARAM, utmSlug } from "@/lib/render";
 import type { SystemSettings } from "@/lib/types";
 
 export type ArcUtmContext = {
+  leadId?: string;
   company?: string;
   recipientName?: string;
   recipientEmail: string;
@@ -52,6 +53,7 @@ export function tagArcUrl(baseUrl: string, ctx: ArcUtmContext): string {
   const ref = `${company}.${person}.${content}`;
   try {
     const u = new URL(baseUrl);
+    if (ctx.leadId) u.searchParams.set(LEAD_ID_PARAM, ctx.leadId);
     u.searchParams.set("ref", ref);
     u.searchParams.set("utm_source", "outreachos");
     u.searchParams.set("utm_medium", "email");

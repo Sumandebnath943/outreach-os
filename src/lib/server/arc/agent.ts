@@ -6,7 +6,9 @@ import { findOosRecipients, isApprovedArcUrl, loadOwnerContext, type OwnerContex
 import { addresses, dispatch, EMAIL } from "./delivery";
 import { renderArcEmail, type ArcUtmContext } from "./email-format";
 import { arcImage, defaultResume, saveResume, type ArcFile, type Resume } from "./files";
+import { loadArcFollowUpLead, resolveArcLeadTarget } from "./funnel";
 import { arcLookup } from "./lookup";
+import { replySubject } from "../mime";
 import { arcJson, ArcInputError, modelText } from "./model";
 import { clearChannelTurns, finishTurn, getSendMode, history, latestPending, peekTurn, peekTurnRow, resolveTurn, setSendMode, startTurn, updatePendingTurn, updateTurnMessage } from "./store";
 
@@ -20,6 +22,11 @@ type Context = {
   recipientHint?: string;
   company?: string;
   recipientName?: string;
+  roleTitle?: string;
+  leadId?: string;
+  threadId?: string | null;
+  inReplyTo?: string | null;
+  references?: string | null;
   application: boolean;
   resume: Resume | null;
   requiresResume: boolean;
@@ -28,8 +35,9 @@ type Context = {
 };
 type Choice = {
   label: string;
-  action?: Action | "discard" | "set_mode";
+  action?: Action | "discard" | "set_mode" | "arc_followup";
   recipient?: string;
+  leadId?: string;
   skipResume?: boolean;
   allowRecent?: boolean;
   skipReview?: boolean;
@@ -265,8 +273,9 @@ async function extract(message: string, file: ArcFile | undefined, id: string, r
   }
   const company = modelText(vision?.[0].company, 120) || undefined;
   const recipientName = modelText(vision?.[0].contactName, 80) || undefined;
+  const roleTitle = modelText(vision?.[0].role, 120) || undefined;
   const sourceParts = vision
-    ? [rest.join("\n"), replyToText ?? "", company ?? "", modelText(vision[0].role, 150), modelText(vision[0].summary, 2200)]
+    ? [rest.join("\n"), replyToText ?? "", company ?? "", roleTitle ?? "", modelText(vision[0].summary, 2200)]
     : [rest.join("\n"), replyToText ?? ""];
   const source = sourceParts.filter(Boolean).join("\n");
   const requiresResume = vision?.[0].requiresResume === true
@@ -276,7 +285,7 @@ async function extract(message: string, file: ArcFile | undefined, id: string, r
   const requiredSubject = source.match(/^\s*(?:email subject(?: line)?|subject(?: line)?)\s*:\s*([^\r\n]+)$/im)?.[1];
   const hint = recipientHint || (!recipients.length ? extractRecipientHint(firstLine) : undefined);
   return {
-    action, request: firstLine, source, recipients, recipientHint: hint, company, recipientName,
+    action, request: firstLine, source, recipients, recipientHint: hint, company, recipientName, roleTitle,
     application, requiresResume, resume, subject: modelText(vision?.[0].exactSubject ?? requiredSubject, 170),
   };
 }
@@ -291,10 +300,15 @@ function buildDraftObject(
   useFullSignature: boolean,
   company?: string,
   recipientName?: string,
+  roleTitle?: string,
 ): Draft {
+  const finalCompany = company || context.company;
+  const finalRecipientName = recipientName || context.recipientName;
+  const finalRole = roleTitle || context.roleTitle;
   const utmCtx: ArcUtmContext = {
-    company: company || context.company,
-    recipientName: recipientName || context.recipientName,
+    leadId: useFullSignature ? context.leadId : undefined,
+    company: finalCompany,
+    recipientName: finalRecipientName,
     recipientEmail: to,
     purpose: context.application ? "application" : useFullSignature ? "outreach" : "casual",
   };
@@ -306,6 +320,13 @@ function buildDraftObject(
     html: rendered.html,
     richBody: rendered.richBody,
     fullSignature: useFullSignature,
+    leadId: useFullSignature ? context.leadId : undefined,
+    company: finalCompany,
+    recipientName: finalRecipientName,
+    roleTitle: finalRole,
+    threadId: context.threadId ?? null,
+    inReplyTo: context.inReplyTo ?? null,
+    references: context.references ?? null,
     attachment: resume?.resume_name,
   };
 }
@@ -369,7 +390,7 @@ async function compose(
   const owner = await loadOwnerContext(settings);
   const casualHint = looksCasualRequest(context);
   const candidate = await arcJson(`Write this one-off email using the owner's verified Brain. The chosen recipient and whether a résumé PDF is attached are fixed.
-Return JSON {fit, fitReason, company, recipientName, asksForCtc, subject, body, style, question}.
+Return JSON {fit, fitReason, company, recipientName, role, asksForCtc, subject, body, style, question}.
 - fit: "strong" (direct match), "transferable" (adjacent industry/level where verified marketing, brand, GTM, growth, product, or AI strengths transfer cleanly), or "no_match" (completely unrelated field like medicine, civil engineering, chartered accounting, law, or hardware firmware with zero genuine overlap).
 - If fit is "no_match" AND forceExploratory is false: explain briefly in fitReason and leave subject/body empty so Arc asks the owner what to do.
 - If the job description explicitly requires current or expected CTC/salary and it is NOT in ownerRequest or Brain: set asksForCtc=true and leave subject/body empty.
@@ -398,7 +419,17 @@ Return JSON {fit, fitReason, company, recipientName, asksForCtc, subject, body, 
   const fitReason = modelText(candidate.fitReason, 260);
   const company = modelText(candidate.company, 120) || context.company;
   const recipientName = modelText(candidate.recipientName, 80) || context.recipientName;
-  const enrichedContext: Context = { ...context, recipients: [to], resume, company, recipientName };
+  const roleTitle = modelText(candidate.role, 120) || context.roleTitle;
+  const leadTarget = !casualHint ? await resolveArcLeadTarget(to) : null;
+  const enrichedContext: Context = {
+    ...context,
+    recipients: [to],
+    resume,
+    company,
+    recipientName,
+    roleTitle,
+    leadId: context.leadId || leadTarget?.leadId,
+  };
 
   if (fit === "no_match" && !context.forceExploratory) {
     const why = fitReason || "there’s no clear match with your verified marketing, product, or AI background";
@@ -444,7 +475,7 @@ Keep the email concise (100–160 words), calm, professional, and accurate to th
       rawBody = fixedBody;
     }
   }
-  const draft = buildDraftObject(rawBody, subject, to, settings, enrichedContext, resume, useFullSignature, company, recipientName);
+  const draft = buildDraftObject(rawBody, subject, to, settings, enrichedContext, resume, useFullSignature, company, recipientName, roleTitle);
   const fitBanner = fit === "transferable" && fitReason ? `Positioned via transferable strengths (${fitReason}).\n\n` : "";
 
   if (spoken) {
@@ -597,6 +628,67 @@ function matchChoiceByText(message: string, choices: Choice[]): number {
   return -1;
 }
 
+async function draftArcFollowUp(id: string, leadId: string, spoken: boolean): Promise<ArcReply> {
+  const ctx = await loadArcFollowUpLead(leadId);
+  if (!ctx) return finishTurn(id, { text: "Couldn’t find that lead in your pipeline—it may have been deleted." });
+  const { lead, previousSubject, previousBodyText } = ctx;
+  const settings = await getSettings();
+  const owner = await loadOwnerContext(settings);
+  const person = lead.first_name && lead.first_name !== "Team" ? lead.first_name : "";
+  const warmNote = (lead.portfolio_visit_count > 0 || lead.click_count > 0)
+    ? `Engagement observed: ${lead.portfolio_visit_count} portfolio visits, ${lead.click_count} clicks.`
+    : "No portfolio visit recorded yet.";
+
+  const candidate = await arcJson(`Write a short, calm, professional same-thread follow-up email (60–95 words) for this Arc pipeline lead.
+Return JSON {body}.
+- Reference the exact role/company from the previous email naturally without repeating the whole first email.
+- Never mention that you tracked their clicks or portfolio visits; if engagement was observed, simply keep the note warm and offer a quick 15-minute call.
+- Zero fabrication, zero hype, zero apologies, strict phrasing guardrails (vendor budgets, substantial traffic growth, 20+ program/project launches, never WOLAMBO).
+- Use {{tracked_portfolio_url|my portfolio}} only if helpful; leave signature to server.`, {
+    company: lead.company_name,
+    recipientName: person || "Team",
+    roleTitle: lead.target_role_opening || "",
+    touchNumber: (lead.current_touch || 1) + 1,
+    previousSubject,
+    previousEmailSummary: previousBodyText,
+    engagement: warmNote,
+    brain: owner.brain,
+  });
+
+  const rawBody = modelText(candidate.body, 2500);
+  const subject = replySubject(previousSubject || `${lead.target_role_opening || "Application"} — ${settings.sender_name || "Suman Debnath"}`);
+  const to = lead.email.trim().toLowerCase();
+  if (!rawBody || !validateDraft(subject, rawBody, to, owner, false)) {
+    return finishTurn(id, { text: "Couldn’t generate a clean follow-up draft. Try asking Arc directly with a note." });
+  }
+  const followContext: Context = {
+    action: "draft",
+    request: `Follow up with ${lead.company_name}`,
+    source: previousBodyText,
+    recipients: [to],
+    company: lead.company_name,
+    recipientName: person || undefined,
+    roleTitle: lead.target_role_opening || undefined,
+    leadId: lead.id,
+    threadId: lead.gmail_thread_id,
+    inReplyTo: lead.last_message_id_header,
+    references: lead.references_header || lead.last_message_id_header,
+    application: true,
+    resume: null,
+    requiresResume: false,
+    subject,
+  };
+  const draft = buildDraftObject(rawBody, subject, to, settings, followContext, null, true, lead.company_name, person || undefined, lead.target_role_opening || undefined);
+  return presentDraft(
+    id,
+    `Here’s your Touch ${(lead.current_touch || 1) + 1} same-thread follow-up for ${lead.company_name}. Tap Send now, or reply with edits.`,
+    followContext,
+    draft,
+    null,
+    { spoken, allowRecent: true },
+  );
+}
+
 async function executeChoice(
   id: string,
   channel: ArcChannel,
@@ -607,6 +699,7 @@ async function executeChoice(
 ): Promise<ArcReply> {
   if (selected.action === "discard") return finishTurn(id, { text: "Discarded that draft." });
   if (selected.action === "set_mode" && selected.mode) return handleModeCommand(id, selected.mode);
+  if (selected.action === "arc_followup" && selected.leadId) return draftArcFollowUp(id, selected.leadId, spoken);
   const context: Context = {
     ...pending.context,
     action: (selected.action as Action | undefined) ?? pending.context.action,

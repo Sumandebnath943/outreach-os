@@ -88,6 +88,8 @@ export interface Lead {
   email_check_next_at?: string;
   deleted_at?: string | null;
   last_reply_checked_at?: string | null;
+  lead_source?: "CAMPAIGN" | "ARC";
+  arc_followup_nudged_at?: string | null;
   is_test?: boolean;
   import_batch_id?: string | null;
   id: string;

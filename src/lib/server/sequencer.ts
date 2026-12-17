@@ -12,6 +12,7 @@ import { appendReference, buildMime, newMessageId, replySubject } from "./mime";
 import { isResendConfigured, sendViaResend } from "./resend";
 import { maybeSendDigest } from "./digest";
 import { isTelegramConfigured, sendTelegram } from "./telegram";
+import { nudgeDueArcFollowUps } from "./arc/funnel";
 import { pixelUrl, trackedLinks } from "./tracking";
 import type { ReplyInsight } from "../ai";
 import { dossierUrl, formatReplyAlert, gmailUrl } from "../notify";
@@ -150,6 +151,7 @@ async function alertReply(lead: Lead, result: Reply, insight: ReplyInsight, late
  */
 async function oooResumeAt(lead: Lead, insight: ReplyInsight, receivedAt: Date, settings: SystemSettings, templates: SequenceTemplate[]): Promise<Date | null> {
   if (!settings.auto_resume_ooo || insight.sentiment !== "OUT_OF_OFFICE") return null;
+  if (lead.lead_source === "ARC") return null;
   if (lead.current_touch < 1 || lead.current_touch >= 4 || !SENDABLE_STAGES.includes(lead.funnel_stage)) return null;
   const prior = await db().from("tracking_events").select("metadata").eq("lead_id", lead.id).eq("event_type", "REPLY_RECEIVED");
   const resumes = ((prior.data as { metadata: Record<string, unknown> }[] | null) ?? []).filter((e) => e.metadata?.autoResumeAt).length;
@@ -668,7 +670,7 @@ async function runQueue(
   nextPhase("replySync");
   const replyMetrics = metrics.replySync;
   if (gmail) {
-    const [active, ghosted] = await Promise.all([
+    const [active, ghosted, arcActive] = await Promise.all([
       db()
         .from("leads")
         .select(REPLY_CANDIDATE_COLUMNS).is("deleted_at", null)
@@ -683,8 +685,21 @@ async function runQueue(
         .eq("sub_stage", "GHOSTED")
         .gte("archived_at", addCalendarDays(now, -LATE_REPLY_WINDOW_DAYS).toISOString())
         .order("last_reply_checked_at", { ascending: true, nullsFirst: true }).order("id").limit(300),
+      db()
+        .from("leads")
+        .select(REPLY_CANDIDATE_COLUMNS).is("deleted_at", null)
+        .eq("lead_source", "ARC")
+        .eq("sequence_active", false)
+        .gte("current_touch", 1)
+        .in("funnel_stage", SENDABLE_STAGES)
+        .order("last_reply_checked_at", { ascending: true, nullsFirst: true }).order("id").limit(100),
     ]);
-    const leads = [...(must(active, "load active leads") as ReplyCandidate[]), ...(must(ghosted, "load ghosted leads") as ReplyCandidate[])].sort((a, b) =>
+    const arcRows = arcActive.error ? [] : ((arcActive.data as ReplyCandidate[] | null) ?? []);
+    const byId = new Map<string, ReplyCandidate>();
+    for (const row of [...(must(active, "load active leads") as ReplyCandidate[]), ...(must(ghosted, "load ghosted leads") as ReplyCandidate[]), ...arcRows]) {
+      byId.set(row.id, row);
+    }
+    const leads = Array.from(byId.values()).sort((a, b) =>
       (a.last_reply_checked_at ? Date.parse(a.last_reply_checked_at) : 0) - (b.last_reply_checked_at ? Date.parse(b.last_reply_checked_at) : 0) || a.id.localeCompare(b.id));
     replyMetrics.candidates = leads.length;
     const firstSent = await firstSentAt(leads.map((l) => l.id));
@@ -784,6 +799,14 @@ async function runQueue(
     } catch (e) {
       console.error("[queue] archive failed", lead.email, e);
     }
+  }
+
+  // 3b ─ Arc follow-up nudges (Approach 1): notify on Telegram when an Arc lead has gone 4+ business days without a reply.
+  try {
+    const nudged = await nudgeDueArcFollowUps(now);
+    if (nudged) report.notes.push(`Arc follow-up nudge${nudged > 1 ? "s" : ""} sent to Telegram: ${nudged}.`);
+  } catch (e) {
+    console.error("[queue] arc follow-up nudge failed", e);
   }
 
   // 4 ─ Daily quota.

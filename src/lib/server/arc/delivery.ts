@@ -10,6 +10,7 @@ import { env } from "../env";
 import { gmailClient } from "../gmail";
 import { encodeHeader, formatAddress } from "../mime";
 import { arcConfig } from "./config";
+import { recordArcSendInFunnel } from "./funnel";
 import { loadResume, type ArcFile, type Resume } from "./files";
 import { ArcInputError } from "./model";
 
@@ -56,7 +57,10 @@ export function arcMime(draft: Draft, sender: { name: string; email: string }, i
 
   const headers = [
     `From: ${formatAddress(sender.email, sender.name)}`, `To: ${draft.to}`, `Subject: ${encodeHeader(draft.subject)}`,
-    `Message-ID: ${rfcId(id, sender.email)}`, `Date: ${new Date().toUTCString()}`, "MIME-Version: 1.0",
+    `Message-ID: ${rfcId(id, sender.email)}`,
+    ...(draft.inReplyTo ? [`In-Reply-To: ${draft.inReplyTo.replace(/[\r\n]+/g, " ").trim()}`] : []),
+    ...(draft.references ? [`References: ${draft.references.replace(/[\r\n]+/g, " ").trim()}`] : []),
+    `Date: ${new Date().toUTCString()}`, "MIME-Version: 1.0",
   ];
   const body = file ? [
     `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`, "", `--${mixedBoundary}`, ...contentPart, `--${mixedBoundary}`,
@@ -165,7 +169,9 @@ export async function dispatch(
 
   let sent: gmail_v1.Schema$Message;
   try {
-    const result = await gmail.users.messages.send({ userId: "me", requestBody: { raw } }, { retry: false, timeout: 10_000 });
+    const requestBody: { raw: string; threadId?: string } = { raw };
+    if (draft.threadId) requestBody.threadId = draft.threadId;
+    const result = await gmail.users.messages.send({ userId: "me", requestBody }, { retry: false, timeout: 10_000 });
     sent = result.data;
     if (!sent.id || !sent.threadId) throw new Error("Missing Gmail receipt");
   } catch (error) {
@@ -183,11 +189,21 @@ export async function dispatch(
     };
   }
   const stored = await db().from("arc_sends").update({ state: "sent", gmail_id: sent.id, gmail_thread: sent.threadId, accepted_at: new Date().toISOString() }).eq("id", id);
+  const funnelLeadId = await recordArcSendInFunnel({
+    turnId: id,
+    draft,
+    rfcId: rfcId(id, settings.sender_email),
+    gmailMessageId: sent.id,
+    gmailThreadId: sent.threadId,
+    settings,
+  });
+  const links = [{ label: "Open in Gmail", href: gmailLink(sent.threadId!) }];
+  if (funnelLeadId) links.push({ label: "Open in Pipeline", href: `/leads/${funnelLeadId}` });
   return {
     status: "sent",
     reply: {
-      text: `Gmail accepted the email to ${draft.to}.\nSubject: ${draft.subject}${attachment ? `\nAttached: ${attachment.name}` : ""}${stored.error ? "\nThe receipt could not be saved. Check Gmail before trying again." : ""}`,
-      links: [{ label: "Open in Gmail", href: gmailLink(sent.threadId!) }],
+      text: `Gmail accepted the email to ${draft.to}.\nSubject: ${draft.subject}${attachment ? `\nAttached: ${attachment.name}` : ""}${funnelLeadId ? "\nTracked in Pipeline (Outreach Active)." : ""}${stored.error ? "\nThe receipt could not be saved. Check Gmail before trying again." : ""}`,
+      links,
     },
   };
 }

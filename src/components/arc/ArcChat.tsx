@@ -560,17 +560,6 @@ export function ArcChat() {
               <Plus className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">New</span>
             </button>
-            {(hasConversation || voice.active) && (
-              <button
-                type="button"
-                aria-label="Wave to Arc"
-                title="Wave to Arc"
-                onClick={performance.greet}
-                className="shrink-0 rounded-full focus-visible:outline-2 focus-visible:outline-[#c7a4fa]"
-              >
-                <ArcMascot size={28} animated expression={expression} />
-              </button>
-            )}
             <span className="truncate text-sm font-semibold text-fg">Arc</span>
             {state && (
               <span className="hidden items-center gap-1.5 rounded-full border border-line/80 px-2 py-0.5 text-[11px] text-muted sm:inline-flex" title={state.mode === "live" ? "Live sending enabled" : "Check Vercel env vars"}>
@@ -760,13 +749,9 @@ export function ArcChat() {
               </div>
             )}
 
-            {/* Conversation turns — clean borderless editorial prose for Arc replies, no duplicate mascot */}
+            {/* Conversation turns — clean borderless editorial prose for Arc replies, no duplicate mascot or read-aloud clutter */}
             {state?.turns.map(turn => {
               const reply = turn.reply;
-              const puck = Boolean(state.puckVoice && reply?.conversation && !reply.draft && reply.text.length <= ARC_PUCK_TEXT_LIMIT);
-              const playback = performance.voiceState?.id === turn.id ? performance.voiceState.phase : null;
-              const voiceLabel = playback === "ready" ? "Play audio" : playback === "loading" ? "Cancel audio"
-                : playback === "speaking" ? "Stop reading" : puck ? "Read aloud with Puck" : "Read aloud";
               const isEditing = editingDraft?.turnId === turn.id;
               const canEditDraft = Boolean(reply?.draft && reply.choices?.length);
 
@@ -897,26 +882,15 @@ export function ArcChat() {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                      {reply?.links?.map(link => (
-                        <a key={link.href} href={link.href} target={link.href.startsWith("http") ? "_blank" : undefined} rel="noreferrer" className="text-xs text-muted underline underline-offset-4 hover:text-fg">
-                          {link.label}
-                        </a>
-                      ))}
-                      {reply && (puck || performance.speechAvailable) && (
-                        <button
-                          type="button"
-                          disabled={voice.active && !playback}
-                          className="text-xs text-muted hover:text-fg disabled:opacity-40"
-                          onClick={() => {
-                            const text = reply.draft ? `${reply.text}. Subject: ${reply.draft.subject}. ${reply.draft.body}` : reply.text;
-                            performance.speak(turn.id, text, puck, reply.voiceMood === "calm" || !reply.conversation);
-                          }}
-                        >
-                          {voiceLabel}
-                        </button>
-                      )}
-                    </div>
+                    {reply?.links && reply.links.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        {reply.links.map(link => (
+                          <a key={link.href} href={link.href} target={link.href.startsWith("http") ? "_blank" : undefined} rel="noreferrer" className="text-xs text-muted underline underline-offset-4 hover:text-fg">
+                            {link.label}
+                          </a>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1007,6 +981,18 @@ export function ArcChat() {
           </div>
         </form>
       </div>
+      {/* Option A: Single clearly visible floating corner companion during active chats / voice mode */}
+      {(hasConversation || voice.active) && (
+        <button
+          type="button"
+          aria-label="Wave to Arc"
+          title="Arc — click to wave"
+          onClick={performance.greet}
+          className="fixed bottom-5 right-5 z-20 hidden rounded-full border border-line/80 bg-card/90 p-1.5 shadow-lg backdrop-blur transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c7a4fa] lg:flex"
+        >
+          <ArcMascot size={68} animated expression={expression} />
+        </button>
+      )}
     </section>
   );
 }
