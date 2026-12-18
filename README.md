@@ -1,6 +1,8 @@
 # OutreachOS
 
-> **Current upgrade:** apply migrations through **016_batch_reply_checks.sql**. See the [worker CPU rollout and rollback guide](docs/WORKER_CPU.md) and the [email precheck upgrade](docs/UPGRADE_014.md).
+> **Current upgrade:** apply migrations through **020_arc_funnel.sql**. See [Arc operations](docs/ARC_OPERATIONS.md), the [worker CPU rollout and rollback guide](docs/WORKER_CPU.md), and the [email precheck upgrade](docs/UPGRADE_014.md).
+>
+> **Live deployment:** source main syncs to the second GitHub repository, and Vercel deploys from that mirror. Start with the [handoff](docs/HANDOFF.md) and [production operations guide](docs/PRODUCTION_OPERATIONS.md).
 
 A self-hosted job search and cold outreach funnel CRM for **Suman Debnath**. It is aimed at Senior Brand Marketing Manager, AI PMM and AI PM roles in India and the US.
 
@@ -31,6 +33,7 @@ Next.js 15 (App Router) · Supabase Postgres · Gmail API (OAuth2) / Resend · T
 | Gmail send, Message-ID read-back, thread and inbox reply/bounce detection | `src/lib/server/gmail.ts` |
 | Template merge, text/HTML rendering, tracked links | `src/lib/render.ts`, `src/lib/server/tracking.ts` |
 | Business-day and timezone windows | `src/lib/schedule.ts` |
+| Arc assistant (Web Chat, Telegram webhook, Brain/Memory, HTML/UTM emails, funnel sync, Groq failover) | `src/lib/server/arc/*`, `src/components/arc/*`, `supabase/migrations/017–020` |
 | Portfolio tracker component | `docs/PORTFOLIO_SNIPPET.md` |
 
 ### Dashboard views
@@ -40,6 +43,7 @@ Next.js 15 (App Router) · Supabase Postgres · Gmail API (OAuth2) / Resend · T
 - **`/leads`:** searchable, filterable and sortable paginated directory; bulk pause, archive, export and Trash. Dedicated `/leads/:id` details pages. Trash is retained for 30 days; restored records remain paused.
 - **`/import`:** drag-and-drop CSV import with automatic header mapping, a duplicate preview, Geo/Track overrides, and a sample CSV.
 - **`/templates` Sequence Studio:** edit T1, T2A (warm), T2B (cold), T3 and T4 for each role track, with a live preview. Role tracks inherit `HYBRID_DEFAULT` until you fork a touch.
+- **`/arc` Arc Assistant:** private ChatGPT/Claude-style web chat with collapsible chat sessions, Auto send / Approval gate toggle, inline Draft Editor, editable Brain & Memory panel, 1-click default résumé PDF upload, hands-free Voice mode, and a `68px` floating bottom-right animated companion (mirrors the same Arc agent available on Telegram).
 - **`/settings`:** caps, jitter, send windows, provider, sender identity, Gmail connect, and the portfolio snippet with your URL pre-filled.
 
 The persistent top bar shows Total, Active, Warm, Triage, Interviews and Today's Quota. It also holds the Approval Gate / Auto-Pilot toggle and the **Sync Replies & Run Queue** button.
@@ -60,6 +64,8 @@ The persistent top bar shows Total, Active, Warm, Triage, Interviews and Today's
 | `/api/templates` | GET · PUT · DELETE | Read and upsert templates; delete role-track overrides |
 | `/api/settings` | GET · PUT | Mode, caps, windows, provider, identity |
 | `/api/stats` | GET | KPI bar |
+| `/api/arc` | GET · POST · PATCH · DELETE | Authenticated Arc web chat turns, sessions, send mode, Brain memories, inline draft edits, uploads & Voice mode |
+| `/api/arc/telegram` | POST | Secret-authenticated inbound Telegram webhook for owner-only Arc commands, screenshots & 1-tap send/follow-up buttons |
 | `/api/auth/google/start`, `/callback` | GET | Gmail OAuth. Stores the refresh token in `system_settings` |
 
 ## Sequencer rules (as implemented)
@@ -124,7 +130,7 @@ The dossier shows these as "ignored, likely automated". They never make a lead W
 ## Setup runbook
 
 ### 1. Supabase
-1. Create a project, then run the migration files in order in the SQL Editor: `001` through `015`.
+1. Create a project, then run the migration files in order in the SQL Editor: `001` through `020`.
    A database set up earlier only needs the ones it hasn't run yet. They are all safe to re-run.
    - `006` installs the best-practice master sequence (see `docs/TEMPLATE_PROPOSAL.md`).
    - `007` adds the Telegram digest bookkeeping.
@@ -136,6 +142,8 @@ The dossier shows these as "ignored, likely automated". They never make a lead W
      - Subjects follow the "Role — Suman Debnath, credential" format.
      - It also applies the updated signature.
    - `011` adds the shared email signature (Settings → *Email signature*, inserted by `{{signature}}`) and the LinkedIn URL. It switches the templates to labelled links: `{{tracked_portfolio_url|my portfolio}}` renders as a clickable phrase but still carries `ref` and UTM tags.
+   - `013`–`016` add lead-management hardening, free email prechecks, and batched reply-check timestamps.
+   - `017`–`020` add the Arc assistant schema, private résumé bucket, chat sessions & persisted Auto/Approval send mode (`018`), editable `arc_memory` Brain (`019`), and Approach 1 OutreachOS funnel tracking (`lead_source = 'ARC'`, `arc_followup_nudged_at`, `arc_sends.lead_id` in `020`). See [docs/ARC_OPERATIONS.md](docs/ARC_OPERATIONS.md).
    - `005` grants table access to the server role. Supabase projects created since mid-2026 no longer do this automatically. Without it, the app fails with *"permission denied for table system_settings"*.
 2. Copy two values into your environment:
    - The **Project URL**, from *Project Settings → Data API* or the **Connect** button.
@@ -196,13 +204,9 @@ npm run check
 ```
 
 ### 6. Deploy + schedule the worker
-Deploy to Vercel and set the same env vars. Then schedule the worker with **Supabase Cron**, using migration `009`. It's free, runs on time inside your database, and uses no GitHub Actions minutes. It calls `/api/cron/process-queue`:
-- every **10 minutes Monday–Friday**, for sends, reply detection, alerts and the digest;
-- **hourly on weekends**, for reply detection and Telegram alerts only. Nothing is sent at weekends.
+For the live project, use the [production operations guide](docs/PRODUCTION_OPERATIONS.md) for repository sync, custom domain, environment variables and worker verification.
 
-Why not GitHub Actions or Vercel Cron:
-- **GitHub's `schedule` trigger is best-effort.** Runs are delayed or dropped under load: in testing, about 5 of ~700 scheduled runs actually happened in a week. `.github/workflows/outreach-cron.yml` now only provides a manual **Run workflow** button.
-- **Vercel Cron on the Hobby plan** can run at most once a day.
+For a fresh instance, deploy to Vercel, configure the environment variables and use [migration 009](supabase/migrations/009_supabase_scheduler.sql) to schedule **Supabase Cron**. It calls `/api/cron/process-queue` every **10 minutes on weekdays** and **hourly at minute 07 UTC on weekends**. The dashboard button and `.github/workflows/outreach-cron.yml` provide manual runs of the production queue.
 
 Why every 10 minutes matters:
 - **Pacing:** the worker sends **one email per run**, to keep the human 3–6 minute spacing between sends. 10-minute runs give about 45 sends across an 8-hour window.
@@ -265,7 +269,14 @@ To set it up:
 - It refuses to run while a real lead could be sent, and never changes settings.
 - Commands: `status`, `next <tag>`, `sync`, `resume <tag>`, `archive <tag>`, `cleanup`.
 
-The fully offline equivalent is `npm run simulate`. It runs 32 scenarios on a fake clock and writes `test-results/simulation-report.md`.
+The fully offline equivalent is `npm run simulate`. It runs 52 scenarios on a fake clock and writes `test-results/simulation-report.md`.
+
+### 12. Arc assistant (Web Chat + Telegram)
+Arc is an opt-in personal outreach assistant available in `/arc` and through the owner's private OutreachOS Telegram bot chat:
+- **Pipeline Q&A & one-off emails:** ask for pipeline snapshots, lead lookups, activity, or paste a job description / drop a hiring screenshot to draft or send an email in 1–2 taps.
+- **Brain, Memory & résumé:** uses your verified résumé/portfolio baseline + editable `arc_memory` notes (`"Remember that …"` / `/memory`), automatically attaches your default résumé PDF stored privately in Supabase Storage, and enforces strict honesty & phrasing guardrails.
+- **HTML/UTM emails & funnel tracking:** sends `multipart/alternative` HTML + plain text with hyperlinked anchor text, OutreachOS UTM + `oid=` + `ref=` tags, and the Clean Executive Editorial signature. Professional Arc sends track in `/pipeline` with a violet `ARC` badge (`lead_source = 'ARC'`, `sequence_active = false`), get automatic Gmail reply/bounce detection, and trigger a 4-business-day Telegram follow-up nudge with a 1-tap tailored same-thread draft.
+- **Groq resilience:** uses a separate `ARC_GROQ_API_KEY` with task-scoped prompts (`vision`, `classify`, `chat`, `email`), `reasoning_effort: "low"`, instant `openai/gpt-oss-20b` → `openai/gpt-oss-120b` failover, and `retry-after` backoff. See [docs/ARC_OPERATIONS.md](docs/ARC_OPERATIONS.md) for full configuration and webhook setup.
 
 ## Daily operation
 1. Import a CSV in **Import**. New leads land in `LEAD_QUEUED` with Touch 1 due right away.
