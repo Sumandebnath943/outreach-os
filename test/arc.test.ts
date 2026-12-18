@@ -3,6 +3,7 @@ import type { ArcMemoryItem, ArcReply, ArcSendMode, ArcTurn } from "@/lib/arc";
 import { editPendingDraft, ownerAction, runArc } from "@/lib/server/arc/agent";
 import { findBannedPhraseViolation } from "@/lib/server/arc/brain";
 import { readArcFile } from "@/lib/server/arc/files";
+import { arcJson, ArcInputError } from "@/lib/server/arc/model";
 import { isArcTelegramOwner, receiveArcTelegram, telegramSecretMatches } from "@/lib/server/arc/telegram";
 
 const fake = vi.hoisted(() => ({
@@ -611,4 +612,74 @@ it("authenticates an incoming Telegram webhook and renders hyperlinked HTML draf
   expect(String(sent?.body.text)).toContain("utm_source=outreachos");
   const keyboard = (sent?.body.reply_markup as { inline_keyboard: { text: string }[][] }).inline_keyboard;
   expect(keyboard).toEqual([[expect.objectContaining({ text: "Send now" }), expect.objectContaining({ text: "Discard" })]]);
+});
+
+describe("arcJson scoped prompts and Groq failover", () => {
+  it("uses a lean vision system prompt without email persona and sets reasoning_effort=low for gpt-oss text calls", async () => {
+    const seen: { model: string; system: string; reasoning_effort?: string }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { model: string; reasoning_effort?: string; messages: { content: string }[] };
+      seen.push({ model: body.model, system: body.messages[0].content, reasoning_effort: body.reasoning_effort });
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ ok: true }) } }] });
+    }));
+
+    await arcJson("Read image", {}, "data:image/png;base64,AAAA");
+    await arcJson("Route chat", { message: "hi" }, undefined, { mode: "chat" });
+    await arcJson("Classify follow-up", { message: "send it" }, undefined, { mode: "classify" });
+    await arcJson("Write email", { ownerRequest: "apply" }, undefined, { mode: "email" });
+
+    expect(seen).toHaveLength(4);
+    expect(seen[0].reasoning_effort).toBeUndefined();
+    expect(seen[0].system).not.toContain("STRICT PHRASING");
+    expect(seen[0].system.length).toBeLessThan(350);
+
+    expect(seen[1].reasoning_effort).toBe("low");
+    expect(seen[1].system).toContain("quick-witted companion");
+    expect(seen[1].system).not.toContain("STRICT PHRASING");
+
+    expect(seen[2].reasoning_effort).toBe("low");
+    expect(seen[2].system.length).toBeLessThan(350);
+
+    expect(seen[3].reasoning_effort).toBe("low");
+    expect(seen[3].system).toContain("STRICT PHRASING");
+    expect(seen[3].system).toContain("ZERO FABRICATION");
+  });
+
+  it("automatically fails over from openai/gpt-oss-20b to openai/gpt-oss-120b on HTTP 429", async () => {
+    const modelsTried: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as { model: string };
+      modelsTried.push(body.model);
+      if (body.model === "openai/gpt-oss-20b") {
+        return new Response(JSON.stringify({ error: { message: "Rate limit reached" } }), {
+          status: 429,
+          headers: { "retry-after": "0" },
+        });
+      }
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ kind: "chat", answer: "Still here!" }) } }] });
+    }));
+
+    const result = await arcJson("Route chat", { message: "hey" }, undefined, { mode: "chat" });
+    expect(result).toEqual({ kind: "chat", answer: "Still here!" });
+    expect(modelsTried).toEqual(["openai/gpt-oss-20b", "openai/gpt-oss-120b"]);
+  });
+
+  it("retries once on vision HTTP 429 and surfaces a clear rate-limit error if all attempts stay 429", async () => {
+    let visionAttempts = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      visionAttempts += 1;
+      if (visionAttempts === 1) {
+        return new Response("rate limited", { status: 429, headers: { "retry-after": "0" } });
+      }
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ emails: ["hr@example.com"], unclear: false }) } }] });
+    }));
+
+    const recovered = await arcJson("Read image", {}, "data:image/png;base64,AAAA");
+    expect(recovered).toEqual({ emails: ["hr@example.com"], unclear: false });
+    expect(visionAttempts).toBe(2);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("rate limited", { status: 429, headers: { "retry-after": "0" } })));
+    await expect(arcJson("Write email", {}, undefined, { mode: "email" }))
+      .rejects.toThrow(new ArcInputError("Arc’s AI model is briefly rate-limited. Wait a few seconds and try again."));
+  });
 });

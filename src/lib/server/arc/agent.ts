@@ -389,21 +389,14 @@ async function compose(
   const settings = await getSettings();
   const owner = await loadOwnerContext(settings);
   const casualHint = looksCasualRequest(context);
-  const candidate = await arcJson(`Write this one-off email using the owner's verified Brain. The chosen recipient and whether a résumé PDF is attached are fixed.
+  const candidate = await arcJson(`Write this one-off email using the owner's verified Brain. Recipient and attachment choice are fixed.
 Return JSON {fit, fitReason, company, recipientName, role, asksForCtc, subject, body, style, question}.
-- fit: "strong" (direct match), "transferable" (adjacent industry/level where verified marketing, brand, GTM, growth, product, or AI strengths transfer cleanly), or "no_match" (completely unrelated field like medicine, civil engineering, chartered accounting, law, or hardware firmware with zero genuine overlap).
-- If fit is "no_match" AND forceExploratory is false: explain briefly in fitReason and leave subject/body empty so Arc asks the owner what to do.
-- If the job description explicitly requires current or expected CTC/salary and it is NOT in ownerRequest or Brain: set asksForCtc=true and leave subject/body empty.
-- ZERO FABRICATION: Never claim industry experience (e.g. hospitality/restaurant footfall), employers, tools, or metrics not in the Brain.
-- NEVER APOLOGIZE OR ADMIT GAPS: Never say "Although I haven't worked in..." or "While I don't have X experience...". Confidently lead with verified transferable strengths from the Brain.
-- CONCISE OOS STYLE: Calm, professional, grounded, and concise (**100–160 words** for applications/outreach, 25–60 words for casual notes). Crisp 2-line opener, 2–3 short concrete bullets, one simple low-friction ask, "Best regards,". No wild claims or hype clichés ("I hope you're well", "proven track record", "dynamic", "passionate").
-- STRICT PHRASING: Say "vendor budgets" (never ₹30–40L / ₹40–60L), "substantial traffic growth" (never 40–50%), "20+ program/project launches" (never 20+ GTM launches), and "early experience with a solo page with 82K+ followers in 2014" (NEVER mention WOLAMBO).
-- NEVER name PIBM in the opening sentence; cite it in body proof only when helpful. Never mention notice period or CTC unless the JD explicitly asks.
-- HYPERLINKED LINKS ONLY: When referencing the portfolio or résumé page in the body, ALWAYS write {{tracked_portfolio_url|my portfolio}} or {{tracked_resume_url|my résumé}} (and {{tracked_linkedin_url|LinkedIn}} if needed) — NEVER paste raw https:// URLs in prose.
-- style is "casual" for brief/informal/test notes or "professional" for applications and outreach. For casual notes, keep it brief and natural without career credentials.
-- company: employer/company name if known (for UTM tagging), else "". recipientName: recipient's first name if known, else "".
-- Leave the signature to the server (do not write a signature block). Do not include placeholders, HTML, or additional email addresses.
-- Set question ONLY if the request genuinely has zero topic/purpose.`, {
+- fit: "strong", "transferable" (adjacent industry/level framed via verified strengths), or "no_match" (completely unrelated licensed/specialized field with zero overlap).
+- If fit is "no_match" and forceExploratory is false: explain briefly in fitReason and leave subject/body empty.
+- If the JD explicitly requires current/expected CTC and it is not in ownerRequest or Brain: set asksForCtc=true and leave subject/body empty.
+- style: "casual" for brief/informal/test notes (skip career credentials) or "professional" for applications/outreach.
+- company, recipientName, role: extract if known, else "".
+- Leave the signature to the server. No placeholders, HTML, raw URLs, or extra email addresses. Set question ONLY if the request has zero topic/purpose.`, {
     ownerRequest: context.request,
     jobSource: context.source,
     recipient: to,
@@ -413,7 +406,7 @@ Return JSON {fit, fitReason, company, recipientName, role, asksForCtc, subject, 
     attachResume: Boolean(resume),
     requiredSubject: context.subject,
     forceExploratory: Boolean(context.forceExploratory),
-  });
+  }, undefined, { mode: "email" });
 
   const fit = modelText(candidate.fit, 20).toLowerCase();
   const fitReason = modelText(candidate.fitReason, 260);
@@ -465,9 +458,9 @@ Return JSON {fit, fitReason, company, recipientName, role, asksForCtc, subject, 
   const phraseIssue = findBannedPhraseViolation(`${subject}\n${rawBody}`);
   if (phraseIssue) {
     const fixed = await arcJson(`Rewrite this draft strictly following this phrasing rule: ${phraseIssue}
-Keep the email concise (100–160 words), calm, professional, and accurate to the Brain. Keep body links as {{tracked_portfolio_url|my portfolio}} / {{tracked_resume_url|my résumé}}. Leave the signature to the server. Return JSON {subject, body}.`, {
+Return JSON {subject, body}. Keep it concise, grounded, and accurate to the Brain with hyperlinked tokens and no signature block.`, {
       brain: owner.brain, previousDraft: { subject, body: rawBody },
-    });
+    }, undefined, { mode: "email" });
     const fixedSubject = context.subject || modelText(fixed.subject, 170) || subject;
     const fixedBody = modelText(fixed.body, 4500);
     if (fixedBody && validateDraft(fixedSubject, fixedBody, to, owner, Boolean(resume)) && !findBannedPhraseViolation(`${fixedSubject}\n${fixedBody}`)) {
@@ -490,23 +483,17 @@ Keep the email concise (100–160 words), calm, professional, and accurate to th
   return reviewAndSend(id, enrichedContext, draft, rawBody, resume, owner, settings, useFullSignature);
 }
 
-async function reviewDraftOnce(context: Context, draft: Draft, owner: OwnerContext): Promise<{ pass: boolean; question: string }> {
+async function reviewDraftOnce(context: Context, draft: Draft, owner: OwnerContext, useFullSignature: boolean): Promise<{ pass: boolean; question: string }> {
   const banned = findBannedPhraseViolation(`${draft.subject}\n${draft.body}`);
   if (banned) return { pass: false, question: banned };
   const review = await arcJson(`Review this proposed email against the owner's request, job source and verified Brain.
 Return {pass:boolean, question:string}.
-- pass is true when the email fulfills the owner's request accurately without:
-  1. fabricating industry experience, employers, or metrics not in the Brain,
-  2. apologizing or admitting lack of experience ("although I don't have..."),
-  3. naming PIBM in the opening sentence,
-  4. mentioning notice period or CTC when not asked,
-  5. using forbidden phrasing (WOLAMBO, ₹30–40L / ₹40–60L, 40–50%, 20+ GTM launches),
-  6. wrong role/company or broken attachment/link consistency.
-- Simple, casual, or test notes requested by the owner do NOT need a job source, role, or employer—pass them as long as they accurately reflect what the owner asked.
-- Set pass=false ONLY for a genuine material defect and describe the exact defect in one concise sentence in question.`, {
-    request: context.request, source: context.source, brain: owner.brain, requiredSubject: context.subject, approvedLinks: owner.approvedLinks,
+- pass=true when accurate with zero fabrication, no gap apologies, no PIBM in opener, no unrequested notice period/CTC, no forbidden phrasing, and consistent role/company/attachments.
+- Casual/test notes do not need a job source or employer—pass if they reflect the owner's request.
+- Set pass=false ONLY for a material defect and state it in one concise sentence in question.`, {
+    request: context.request, source: context.source, brain: useFullSignature ? owner.brain : "", requiredSubject: context.subject, approvedLinks: owner.approvedLinks,
     draft: { to: draft.to, subject: draft.subject, body: draft.body, attachment: draft.attachment },
-  });
+  }, undefined, { mode: "email" });
   return { pass: review.pass === true, question: modelText(review.question, 250) };
 }
 
@@ -520,32 +507,25 @@ async function reviewAndSend(
   settings: Awaited<ReturnType<typeof getSettings>>,
   useFullSignature: boolean,
 ): Promise<ArcReply> {
-  const first = await reviewDraftOnce(context, draft, owner);
+  const first = await reviewDraftOnce(context, draft, owner, useFullSignature);
   if (first.pass) return dispatchAndRecord(id, context, draft, resume);
 
   // Auto-rewrite ONCE to remove any fabricated claim or gap-apology using verified transferable strengths!
   const defect = first.question || "Remove any unsupported claim and reframe using only verified strengths from the Brain.";
   const rewritten = await arcJson(`Rewrite this draft to fix the flagged issue strictly using verified facts from the Brain.
 Issue to fix: ${defect}
-Rules:
-- ZERO fabrication: remove every unsupported claim completely.
-- NEVER apologize or admit lack of experience (no "Although I haven't worked in...").
-- Frame the owner's verified transferable strengths confidently.
-- Never name PIBM in the opening sentence.
-- Keep links hyperlinked using {{tracked_portfolio_url|my portfolio}} / {{tracked_resume_url|my résumé}} (no raw URLs).
-- Leave the signature to the server.
-Return JSON {subject, body}.`, {
+Return JSON {subject, body}. Remove unsupported claims, never apologize for gaps, frame transferable strengths confidently, keep hyperlinked tokens, leave signature to server.`, {
     request: context.request,
     source: context.source,
     brain: owner.brain,
     previousDraft: { subject: draft.subject, body: rawBody },
     attachResume: Boolean(resume),
-  });
+  }, undefined, { mode: "email" });
   const nextSubject = context.subject || modelText(rewritten.subject, 170) || draft.subject;
   const nextRawBody = modelText(rewritten.body, 4500);
   if (nextRawBody && validateDraft(nextSubject, nextRawBody, draft.to, owner, Boolean(resume))) {
     const fixedDraft = buildDraftObject(nextRawBody, nextSubject, draft.to, settings, context, resume, useFullSignature);
-    const second = await reviewDraftOnce(context, fixedDraft, owner);
+    const second = await reviewDraftOnce(context, fixedDraft, owner, useFullSignature);
     if (second.pass) return dispatchAndRecord(id, context, fixedDraft, resume);
     const note = second.question || defect;
     return presentDraft(id, note, context, fixedDraft, resume, { sendLabel: "Send anyway", skipReview: true });
@@ -573,17 +553,14 @@ async function reviseDraft(
   const settings = await getSettings();
   const owner = await loadOwnerContext(settings);
   const updated = await arcJson(`Revise this existing email draft according to the owner's instructions. Return JSON {subject, body, style}.
-- Keep everything the owner did not ask to change.
-- Never fabricate claims or apologize for gaps; use only verified facts from brain.
-- Keep any body links hyperlinked using {{tracked_portfolio_url|my portfolio}}, {{tracked_resume_url|my résumé}}, or {{tracked_linkedin_url|LinkedIn}} (no raw URLs).
-- Leave the signature to the server (do not include a signature block in body). style is "professional" or "casual".`, {
+Keep everything the owner did not ask to change, use only verified facts, keep hyperlinked tokens, leave signature to server. style is "professional" or "casual".`, {
     currentDraft: { to: current.to, subject: current.subject, body: current.richBody || current.body, attachment: current.attachment },
     instructions,
     recipient: to,
     brain: owner.brain,
     approvedLinks: owner.approvedLinks,
     attachResume: Boolean(resume),
-  });
+  }, undefined, { mode: "email" });
   const subject = modelText(updated.subject, 170) || current.subject;
   const rawBody = modelText(updated.body, 4500);
   if (!validateDraft(subject, rawBody, to, owner, Boolean(resume))) {
@@ -640,11 +617,7 @@ async function draftArcFollowUp(id: string, leadId: string, spoken: boolean): Pr
     : "No portfolio visit recorded yet.";
 
   const candidate = await arcJson(`Write a short, calm, professional same-thread follow-up email (60–95 words) for this Arc pipeline lead.
-Return JSON {body}.
-- Reference the exact role/company from the previous email naturally without repeating the whole first email.
-- Never mention that you tracked their clicks or portfolio visits; if engagement was observed, simply keep the note warm and offer a quick 15-minute call.
-- Zero fabrication, zero hype, zero apologies, strict phrasing guardrails (vendor budgets, substantial traffic growth, 20+ program/project launches, never WOLAMBO).
-- Use {{tracked_portfolio_url|my portfolio}} only if helpful; leave signature to server.`, {
+Return JSON {body}. Reference the exact role/company without repeating the first email. Never mention tracking clicks or visits; if engagement was observed, keep the note warm and offer a quick 15-minute call. Leave signature to server.`, {
     company: lead.company_name,
     recipientName: person || "Team",
     roleTitle: lead.target_role_opening || "",
@@ -653,7 +626,7 @@ Return JSON {body}.
     previousEmailSummary: previousBodyText,
     engagement: warmNote,
     brain: owner.brain,
-  });
+  }, undefined, { mode: "email" });
 
   const rawBody = modelText(candidate.body, 2500);
   const subject = replySubject(previousSubject || `${lead.target_role_opening || "Application"} — ${settings.sender_name || "Suman Debnath"}`);
@@ -813,7 +786,7 @@ Classify what they mean and return JSON {intent, newRecipient, toggleResume, and
 - andSend: true ONLY if they both asked for an edit AND explicitly said to send it right away (e.g. "change subject to X and send").`, {
       activeDraft: { to: pending.draft.to, subject: pending.draft.subject, attachment: pending.draft.attachment ?? null },
       message: trimmed.slice(0, 2000),
-    });
+    }, undefined, { mode: "classify" });
     const intent = modelText(classified.intent, 24);
     if (intent === "send_draft") {
       if (spoken) return finishTurn(id, { text: "Switch to text chat and tap Send now when you’re ready to send that draft." });
@@ -854,7 +827,7 @@ Classify what they mean and return JSON {intent, newRecipient, toggleResume, and
       originalRequest: pending.context.request.slice(0, 500),
       recipient: pending.context.recipients[0] ?? "",
       reply: trimmed.slice(0, 1000),
-    });
+    }, undefined, { mode: "classify" });
     const intent = modelText(classified.intent, 20);
     if (intent === "discard") {
       await resolveTurn(channel, activeId);
